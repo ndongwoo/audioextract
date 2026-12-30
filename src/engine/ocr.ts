@@ -8,6 +8,7 @@ import { createWorker, PSM, type Worker as TessWorker } from 'tesseract.js';
 
 import {
   blur3x3Gray,
+  cropRgba,
   encodeGrayPng,
   medianU8,
   otsuThreshold,
@@ -64,10 +65,15 @@ export function hasInk(
   return ratio > 0.004 && ratio < 0.75;
 }
 
-function inkBox(crop: RgbaImage): { w: number; h: number } | null {
+function inkBox(crop: RgbaImage): { x: number; y: number; w: number; h: number } | null {
   const minCh = toMinChannel(crop);
   const bgMed = medianU8(minCh);
-  const thr = Math.min(185, bgMed - 35);
+  let minV = 255;
+  for (let i = 0; i < minCh.length; i++) if (minCh[i] < minV) minV = minCh[i];
+  const span = bgMed - minV;
+  if (span < 25) return null;
+  // Adaptive threshold so fainter digits in low-res captures are never clipped out of the ink box.
+  const thr = Math.min(bgMed - 18, Math.round(bgMed - span * 0.28));
   let minX = crop.width;
   let maxX = -1;
   let minY = crop.height;
@@ -86,7 +92,7 @@ function inkBox(crop: RgbaImage): { w: number; h: number } | null {
     }
   }
   if (count < 4 || maxX < minX || maxY < minY) return null;
-  return { w: maxX - minX + 1, h: maxY - minY + 1 };
+  return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
 }
 
 function preprocessForOcr(
@@ -102,6 +108,20 @@ function preprocessForOcr(
   let w = crop.width;
   let h = crop.height;
 
+  // Contrast-normalize muted ink (e.g. pale antialiased blue/red digits from low-res EMR captures)
+  const bgMed = medianU8(gray);
+  let minV = 255;
+  for (let i = 0; i < gray.length; i++) if (gray[i] < minV) minV = gray[i];
+  const wasMuted = minV > 30 && bgMed - minV >= 25;
+  if (wasMuted) {
+    const span = bgMed - minV;
+    const stretched = new Uint8Array(gray.length);
+    for (let i = 0; i < gray.length; i++) {
+      stretched[i] = Math.max(0, Math.min(255, Math.round(((gray[i] - minV) * 255) / span)));
+    }
+    gray = stretched;
+  }
+
   let scale = targetHeight / Math.max(1, h);
   scale = Math.max(1.0, Math.min(5.0, scale));
   if (Math.abs(scale - 1.0) > 0.05) {
@@ -114,8 +134,8 @@ function preprocessForOcr(
 
   let proc: Uint8Array;
   if (binarize) {
-    const blurred = blur3x3Gray(gray, w, h);
-    proc = otsuThreshold(blurred);
+    const srcForOtsu = wasMuted ? gray : blur3x3Gray(gray, w, h);
+    proc = otsuThreshold(srcForOtsu);
   } else {
     proc = gray;
   }
@@ -234,30 +254,66 @@ export class OcrEngine {
         : [
             [7, false],
             [7, true],
+            [8, false],
             [8, true],
           ];
 
     let bestVal: number | null = null;
     let bestConf = 0;
     let bestRaw = '';
+    let bestRank = -1;
+    const expectMultiDigit = aspect >= 1.15;
 
-    for (const [psm, binarize] of attempts) {
-      const { text, confidence } = await this.recognizeText(crop, {
-        psm,
-        whitelist,
-        targetHeight: 56,
-        binarize,
-      });
-      const cleaned = text.replace(/\s+/g, '').trim();
-      if (!cleaned) continue;
-      const val = Number(cleaned);
-      if (Number.isFinite(val)) {
-        if (confidence > bestConf || bestVal === null) {
-          bestVal = val;
-          bestConf = confidence;
-          bestRaw = cleaned;
+    const runAttempts = async (targetCrop: RgbaImage, list: Array<[number, boolean]>) => {
+      for (const [psm, binarize] of list) {
+        const { text, confidence } = await this.recognizeText(targetCrop, {
+          psm,
+          whitelist,
+          targetHeight: 56,
+          binarize,
+        });
+        const cleaned = text.replace(/\s+/g, '').trim();
+        if (!cleaned) continue;
+        const val = Number(cleaned);
+        if (Number.isFinite(val)) {
+          // If the ink bounding box is clearly wide enough for 2+ digits, penalize a
+          // single-digit read so a clipped digit does not beat a genuine multi-digit read.
+          const isPartial = expectMultiDigit && cleaned.length === 1;
+          const rank = isPartial ? confidence * 0.5 : confidence;
+          if (rank > bestRank || bestVal === null) {
+            bestVal = val;
+            bestConf = confidence;
+            bestRaw = cleaned;
+            bestRank = rank;
+          }
+          if (confidence >= 0.72 && !isPartial) break;
         }
-        if (confidence >= 0.72) break;
+      }
+    };
+
+    await runAttempts(crop, attempts);
+
+    // Wide cells with generous margins around low-res digits often fail full-cell PSM 7;
+    // retry with a tight crop around the ink bounding box when confidence is still low.
+    if (
+      bestRank < 0.72 &&
+      ink &&
+      (ink.w < crop.width * 0.65 || ink.h < crop.height * 0.75)
+    ) {
+      const m = Math.max(3, Math.round(ink.h * 0.18));
+      const tight = cropRgba(
+        crop,
+        Math.max(0, ink.x - m),
+        Math.max(0, ink.y - m),
+        ink.w + 2 * m,
+        ink.h + 2 * m,
+      );
+      if (tight.width > 4 && tight.height > 4) {
+        await runAttempts(tight, [
+          [8, false],
+          [7, false],
+          [8, true],
+        ]);
       }
     }
 

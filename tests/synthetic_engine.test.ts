@@ -4,9 +4,48 @@ import { describe, expect, it } from 'vitest';
 
 import { formatEmrText } from '../src/engine/emr_formats.ts';
 import { calibrateGrid, detectPlotRects } from '../src/engine/grid_detector.ts';
+import { resizeRgbaBicubic, type RgbaImage } from '../src/engine/image.ts';
 import { createEmptyEar, type AudiogramResult } from '../src/engine/models.ts';
+import type { OcrEngine } from '../src/engine/ocr.ts';
+import { extractAudiogram } from '../src/engine/pipeline.ts';
 import { detectSymbolsForEar } from '../src/engine/symbols.ts';
 import { buildSyntheticReport } from './synthetic_report.ts';
+
+/** Box-filter downsample to simulate low-resolution antialiased EMR viewer captures. */
+function downsampleBox(src: RgbaImage, dw: number, dh: number): RgbaImage {
+  const out = new Uint8ClampedArray(dw * dh * 4);
+  const rx = src.width / dw;
+  const ry = src.height / dh;
+  for (let y = 0; y < dh; y++) {
+    const sy0 = Math.floor(y * ry);
+    const sy1 = Math.max(sy0 + 1, Math.min(src.height, Math.ceil((y + 1) * ry)));
+    for (let x = 0; x < dw; x++) {
+      const sx0 = Math.floor(x * rx);
+      const sx1 = Math.max(sx0 + 1, Math.min(src.width, Math.ceil((x + 1) * rx)));
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      let n = 0;
+      for (let sy = sy0; sy < sy1; sy++) {
+        for (let sx = sx0; sx < sx1; sx++) {
+          const o = (sy * src.width + sx) * 4;
+          r += src.data[o];
+          g += src.data[o + 1];
+          b += src.data[o + 2];
+          a += src.data[o + 3];
+          n++;
+        }
+      }
+      const d = (y * dw + x) * 4;
+      out[d] = Math.round(r / n);
+      out[d + 1] = Math.round(g / n);
+      out[d + 2] = Math.round(b / n);
+      out[d + 3] = Math.round(a / n);
+    }
+  }
+  return { width: dw, height: dh, data: out };
+}
 
 describe('Synthetic audiogram calibration and symbol detection (CI-safe)', () => {
   it('calibrates log2 grid, detects AC symbols, rejects connecting lines, and formats basic EMR', () => {
@@ -50,6 +89,42 @@ describe('Synthetic audiogram calibration and symbol detection (CI-safe)', () =>
       review_reasons: [],
       debug_regions: [],
     };
+    expect(formatEmrText(res, 'basic')).toBe('-/30, -/30');
+  });
+
+  it('extracts low-resolution (~422px) antialiased captures and maps coordinates back', async () => {
+    const full = buildSyntheticReport();
+    const smallW = 422;
+    const smallH = Math.round((full.height * smallW) / full.width);
+    const small = downsampleBox(full, smallW, smallH);
+
+    // Quick sanity check on resizeRgbaBicubic dimensions
+    const up = resizeRgbaBicubic(small, 844, smallH * 2);
+    expect(up.width).toBe(844);
+    expect(up.height).toBe(smallH * 2);
+
+    const stubOcr = {
+      recognizeText: async () => ({ text: 'Hearing-Clinic A Session Date : 2026-12-30 Reliability Good', confidence: 0.95 }),
+      recognizeNumberCell: async () => ({ value: null, confidence: 1, raw: '', unread: false }),
+      terminate: async () => {},
+    } as unknown as OcrEngine;
+
+    const res = await extractAudiogram(small, 'pasted-lowres.png', stubOcr, undefined, 'Hearing-Clinic A');
+    expect(res.image_width).toBe(smallW);
+    expect(res.image_height).toBe(smallH);
+    expect(res.grids.right).toBeDefined();
+    expect(res.grids.left).toBeDefined();
+    expect(res.grids.right!.plot_rect[0] + res.grids.right!.plot_rect[2]).toBeLessThanOrEqual(smallW);
+    expect(res.grids.left!.plot_rect[0] + res.grids.left!.plot_rect[2]).toBeLessThanOrEqual(smallW);
+
+    expect(res.right.ac[500]?.threshold_db).toBe(20);
+    expect(res.right.ac[1000]?.threshold_db).toBe(30);
+    expect(res.right.ac[2000]?.threshold_db).toBe(40);
+    expect(res.left.ac[500]?.threshold_db).toBe(30);
+    expect(res.left.ac[1000]?.threshold_db).toBe(30);
+    expect(res.left.ac[2000]?.threshold_db).toBe(30);
+    expect(res.right.ac[500]?.pixel_x).toBeLessThan(smallW * 0.5);
+    expect(res.left.ac[500]?.pixel_x).toBeGreaterThan(smallW * 0.5);
     expect(formatEmrText(res, 'basic')).toBe('-/30, -/30');
   });
 });

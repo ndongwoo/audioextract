@@ -2,13 +2,14 @@
 
 import { detectFormType } from './form_detector.ts';
 import { calibrateGrid, detectPlotRects } from './grid_detector.ts';
-import type { RgbaImage } from './image.ts';
+import { resizeRgbaBicubic, type RgbaImage } from './image.ts';
 import {
   type AudiogramResult,
   collectReviewItems,
   createEmptyEar,
   type EarResult,
   type FormType,
+  type GridCalibration,
   type ThresholdPoint,
 } from './models.ts';
 import type { OcrEngine } from './ocr.ts';
@@ -106,6 +107,47 @@ function crossValidateEar(earRes: EarResult, topReviewReasons: string[]): void {
   }
 }
 
+const MIN_WORK_WIDTH = 1100;
+const TARGET_WORK_WIDTH = 1400;
+const MAX_UPSCALE_FACTOR = 4.0;
+
+function rescaleGrid(g: GridCalibration, inv: number): GridCalibration {
+  const freqX: Record<number, number> = {};
+  for (const [f, x] of Object.entries(g.freq_x)) freqX[Number(f)] = x * inv;
+  const dbY: Record<number, number> = {};
+  for (const [db, y] of Object.entries(g.db_y)) dbY[Number(db)] = y * inv;
+  return {
+    ...g,
+    plot_rect: [
+      Math.round(g.plot_rect[0] * inv),
+      Math.round(g.plot_rect[1] * inv),
+      Math.round(g.plot_rect[2] * inv),
+      Math.round(g.plot_rect[3] * inv),
+    ],
+    freq_x: freqX,
+    db_y: dbY,
+    octave_px: g.octave_px * inv,
+    db10_px: g.db10_px * inv,
+    x_residual_px: g.x_residual_px * inv,
+    y_residual_px: g.y_residual_px * inv,
+  };
+}
+
+function rescalePoints(pts: Record<number, ThresholdPoint>, inv: number): void {
+  for (const pt of Object.values(pts)) {
+    if (pt.pixel_x !== null) pt.pixel_x *= inv;
+    if (pt.pixel_y !== null) pt.pixel_y *= inv;
+    if (pt.bbox) {
+      pt.bbox = [
+        Math.round(pt.bbox[0] * inv),
+        Math.round(pt.bbox[1] * inv),
+        Math.round(pt.bbox[2] * inv),
+        Math.round(pt.bbox[3] * inv),
+      ];
+    }
+  }
+}
+
 export async function extractAudiogram(
   img: RgbaImage,
   sourceName: string,
@@ -115,6 +157,19 @@ export async function extractAudiogram(
   forcedForm?: FormType,
 ): Promise<AudiogramResult> {
   const t0 = performance.now();
+
+  // Upscale low-resolution captures (e.g., EMR viewer screenshots pasted via clipboard)
+  // so grid lines, symbols, and table cells have sufficient pixel resolution; coordinates
+  // are mapped back to the original image dimensions before returning.
+  let upscale = 1;
+  let workImg = img;
+  if (img.width > 0 && img.height > 0 && img.width < MIN_WORK_WIDTH) {
+    upscale = Math.min(MAX_UPSCALE_FACTOR, TARGET_WORK_WIDTH / img.width);
+    const dw = Math.round(img.width * upscale);
+    const dh = Math.round(img.height * upscale);
+    workImg = resizeRgbaBicubic(img, dw, dh);
+    upscale = dw / img.width;
+  }
 
   const result: AudiogramResult = {
     source_name: sourceName,
@@ -135,7 +190,7 @@ export async function extractAudiogram(
 
   onProgress?.('grid');
   // 1. Form detection + header OCR
-  const formDet = await detectFormType(img, ocr);
+  const formDet = await detectFormType(workImg, ocr);
   result.form_type = forcedForm ?? formDet.formType;
   result.form_confidence = forcedForm ? 1 : formDet.confidence;
   if (result.form_type === 'Unknown') {
@@ -154,7 +209,7 @@ export async function extractAudiogram(
   }
 
   // 2. Plot frame & internal log2/dB grid calibration
-  const rects = detectPlotRects(img);
+  const rects = detectPlotRects(workImg);
   if (rects.length < 2) {
     result.needs_review = true;
     result.review_reasons.push(`청력검사 그래프 영역 2개를 찾지 못했습니다 (검출 ${rects.length}개)`);
@@ -163,8 +218,8 @@ export async function extractAudiogram(
     return result;
   }
 
-  const rightGrid = calibrateGrid(img, rects[0], 'right', result.form_type);
-  const leftGrid = calibrateGrid(img, rects[1], 'left', result.form_type);
+  const rightGrid = calibrateGrid(workImg, rects[0], 'right', result.form_type);
+  const leftGrid = calibrateGrid(workImg, rects[1], 'left', result.form_type);
   result.grids.right = rightGrid;
   result.grids.left = leftGrid;
 
@@ -185,8 +240,8 @@ export async function extractAudiogram(
 
   // 3. Symbol & NR detection (pure JS/V8, <50ms!)
   onProgress?.('symbols');
-  const rSym = detectSymbolsForEar(img, rightGrid, result.form_type);
-  const lSym = detectSymbolsForEar(img, leftGrid, result.form_type);
+  const rSym = detectSymbolsForEar(workImg, rightGrid, result.form_type, upscale);
+  const lSym = detectSymbolsForEar(workImg, leftGrid, result.form_type, upscale);
   result.right.ac = rSym.ac;
   result.right.bc = rSym.bc;
   result.left.ac = lSym.ac;
@@ -195,7 +250,7 @@ export async function extractAudiogram(
   // 4. Metadata, Masking tables, and Speech tables OCR
   onProgress?.('ocr');
   const meta = await extractHeaderMetadata(
-    img,
+    workImg,
     result.form_type,
     formDet.headerText,
     ocr,
@@ -208,8 +263,8 @@ export async function extractAudiogram(
     result.review_reasons.push(...meta.reasons);
   }
 
-  const rMask = await extractMaskingTable(img, rightGrid, result.form_type, ocr, result.debug_regions);
-  const lMask = await extractMaskingTable(img, leftGrid, result.form_type, ocr, result.debug_regions);
+  const rMask = await extractMaskingTable(workImg, rightGrid, result.form_type, ocr, result.debug_regions);
+  const lMask = await extractMaskingTable(workImg, leftGrid, result.form_type, ocr, result.debug_regions);
   result.right.masking_table_ac = rMask.ac;
   result.right.masking_table_bc = rMask.bc;
   result.left.masking_table_ac = lMask.ac;
@@ -228,10 +283,28 @@ export async function extractAudiogram(
 
   const speech =
     result.form_type === 'OTOsuite'
-      ? await extractSpeechOtosuite(img, rightGrid, leftGrid, ocr, result.debug_regions)
-      : await extractSpeechHearingClinicA(img, rightGrid, ocr, result.debug_regions);
+      ? await extractSpeechOtosuite(workImg, rightGrid, leftGrid, ocr, result.debug_regions)
+      : await extractSpeechHearingClinicA(workImg, rightGrid, ocr, result.debug_regions);
   result.right.speech = speech.right;
   result.left.speech = speech.left;
+
+  if (upscale !== 1) {
+    const inv = 1 / upscale;
+    if (result.grids.right) result.grids.right = rescaleGrid(result.grids.right, inv);
+    if (result.grids.left) result.grids.left = rescaleGrid(result.grids.left, inv);
+    rescalePoints(result.right.ac, inv);
+    rescalePoints(result.right.bc, inv);
+    rescalePoints(result.left.ac, inv);
+    rescalePoints(result.left.bc, inv);
+    for (const reg of result.debug_regions) {
+      reg.bbox = [
+        Math.round(reg.bbox[0] * inv),
+        Math.round(reg.bbox[1] * inv),
+        Math.round(reg.bbox[2] * inv),
+        Math.round(reg.bbox[3] * inv),
+      ];
+    }
+  }
 
   if (collectReviewItems(result).length > 0) {
     result.needs_review = true;

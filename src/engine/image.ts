@@ -371,6 +371,77 @@ export function resizeGray(
   return dst;
 }
 
+function catmullRomWeight(t: number): number {
+  const x = Math.abs(t);
+  if (x <= 1) return 1.5 * x * x * x - 2.5 * x * x + 1;
+  if (x < 2) return -0.5 * x * x * x + 2.5 * x * x - 4 * x + 2;
+  return 0;
+}
+
+/** Separable Catmull-Rom bicubic resize of RGBA image (preserves crisp edges when upscaling low-res captures). */
+export function resizeRgbaBicubic(src: RgbaImage, dw: number, dh: number): RgbaImage {
+  const sw = src.width;
+  const sh = src.height;
+  const out = new Uint8ClampedArray(dw * dh * 4);
+  const scaleX = sw / dw;
+  const scaleY = sh / dh;
+
+  const tmp = new Float32Array(dw * sh * 4);
+  for (let x = 0; x < dw; x++) {
+    const fx = (x + 0.5) * scaleX - 0.5;
+    const ix = Math.floor(fx);
+    const tx = fx - ix;
+    const x0 = Math.max(0, Math.min(sw - 1, ix - 1)) * 4;
+    const x1 = Math.max(0, Math.min(sw - 1, ix)) * 4;
+    const x2 = Math.max(0, Math.min(sw - 1, ix + 1)) * 4;
+    const x3 = Math.max(0, Math.min(sw - 1, ix + 2)) * 4;
+    const w0 = catmullRomWeight(tx + 1);
+    const w1 = catmullRomWeight(tx);
+    const w2 = catmullRomWeight(tx - 1);
+    const w3 = catmullRomWeight(tx - 2);
+    for (let y = 0; y < sh; y++) {
+      const rowOff = y * sw * 4;
+      const dstOff = (y * dw + x) * 4;
+      for (let c = 0; c < 4; c++) {
+        tmp[dstOff + c] =
+          src.data[rowOff + x0 + c] * w0 +
+          src.data[rowOff + x1 + c] * w1 +
+          src.data[rowOff + x2 + c] * w2 +
+          src.data[rowOff + x3 + c] * w3;
+      }
+    }
+  }
+
+  for (let y = 0; y < dh; y++) {
+    const fy = (y + 0.5) * scaleY - 0.5;
+    const iy = Math.floor(fy);
+    const ty = fy - iy;
+    const y0 = Math.max(0, Math.min(sh - 1, iy - 1)) * dw * 4;
+    const y1 = Math.max(0, Math.min(sh - 1, iy)) * dw * 4;
+    const y2 = Math.max(0, Math.min(sh - 1, iy + 1)) * dw * 4;
+    const y3 = Math.max(0, Math.min(sh - 1, iy + 2)) * dw * 4;
+    const w0 = catmullRomWeight(ty + 1);
+    const w1 = catmullRomWeight(ty);
+    const w2 = catmullRomWeight(ty - 1);
+    const w3 = catmullRomWeight(ty - 2);
+    const dstRow = y * dw * 4;
+    for (let x = 0; x < dw; x++) {
+      const xo = x * 4;
+      const dstOff = dstRow + xo;
+      for (let c = 0; c < 4; c++) {
+        const v =
+          tmp[y0 + xo + c] * w0 +
+          tmp[y1 + xo + c] * w1 +
+          tmp[y2 + xo + c] * w2 +
+          tmp[y3 + xo + c] * w3;
+        out[dstOff + c] = Math.max(0, Math.min(255, Math.round(v)));
+      }
+    }
+  }
+
+  return { width: dw, height: dh, data: out };
+}
+
 /** 3x3 Gaussian blur on grayscale Uint8Array. */
 export function blur3x3Gray(src: Uint8Array, w: number, h: number): Uint8Array {
   const dst = new Uint8Array(w * h);

@@ -1,6 +1,13 @@
 /** Metadata, masking-level (dB EM) table, and speech audiometry table extractors. */
 
-import { cropRgba, medianU8, type RgbaImage, toGrayLuma } from './image.ts';
+import {
+  cropRgba,
+  medianU8,
+  morphOpenHorizontal,
+  morphOpenVertical,
+  type RgbaImage,
+  toGrayLuma,
+} from './image.ts';
 import {
   AMBIGUOUS_DATE_REASON,
   createEmptySpeech,
@@ -195,18 +202,22 @@ export async function extractMaskingTable(
 
   const gray = toGrayLuma(roi);
   const bgMed = medianU8(gray);
-  const thr = Math.min(215, bgMed - 18);
-  const lineMask = new Uint8Array(roi.width * roi.height);
-  for (let i = 0; i < gray.length; i++) if (gray[i] < thr) lineMask[i] = 1;
-
-  const hProj = rowMeanMask(lineMask, roi.width, roi.height);
   const minDist = Math.max(8, Math.floor(ph * 0.025));
-  let hLines = findPeaks1d(hProj, 0.5, minDist);
-  if (hLines.length < 3) hLines = findPeaks1d(hProj, 0.35, minDist);
 
+  let lineMask = new Uint8Array(roi.width * roi.height);
   let rowBounds: [number, number, number] | null = null;
-  if (hLines.length >= 3) {
+  let usedRelaxed = false;
+
+  const findRowBoundsFromMask = (mask: Uint8Array, morphFilter: boolean): [number, number, number] | null => {
+    const hMask = morphFilter
+      ? morphOpenHorizontal(mask, roi.width, roi.height, Math.max(20, Math.floor(roi.width * 0.35)))
+      : mask;
+    const hProj = rowMeanMask(hMask, roi.width, roi.height);
+    let hLines = findPeaks1d(hProj, 0.5, minDist);
+    if (hLines.length < 3) hLines = findPeaks1d(hProj, 0.35, minDist);
+    if (hLines.length < 3) return null;
     let bestDiff = Infinity;
+    let found: [number, number, number] | null = null;
     for (let i = 0; i < hLines.length - 2; i++) {
       const r1 = hLines[i + 1] - hLines[i];
       const r2 = hLines[i + 2] - hLines[i + 1];
@@ -214,9 +225,23 @@ export async function extractMaskingTable(
         const diff = Math.abs(r1 - r2);
         if (diff < Math.max(7, Math.floor(ph * 0.02)) && diff < bestDiff) {
           bestDiff = diff;
-          rowBounds = [hLines[i], hLines[i + 1], hLines[i + 2]];
+          found = [hLines[i], hLines[i + 1], hLines[i + 2]];
         }
       }
+    }
+    return found;
+  };
+
+  for (const [thr, morphFilter] of [
+    [Math.min(215, bgMed - 18), false],
+    [Math.min(242, bgMed - 13), true],
+  ] as const) {
+    lineMask = new Uint8Array(roi.width * roi.height);
+    for (let i = 0; i < gray.length; i++) if (gray[i] < thr) lineMask[i] = 1;
+    rowBounds = findRowBoundsFromMask(lineMask, morphFilter);
+    if (rowBounds) {
+      usedRelaxed = morphFilter;
+      break;
     }
   }
   if (!rowBounds) return emptyMaskingTable();
@@ -231,8 +256,11 @@ export async function extractMaskingTable(
 
   let freqCells: Record<number, [number, number]> = {};
   if (formType === 'Hearing-Clinic A') {
-    const vProj = colMeanMask(lineMask, roi.width, ryTop, ryBot);
-    const vLines = findPeaks1d(vProj, 0.5, Math.max(10, Math.floor(pw * 0.03)));
+    const vSource = usedRelaxed
+      ? morphOpenVertical(lineMask, roi.width, roi.height, Math.max(10, Math.floor((ryBot - ryTop) * 0.55)))
+      : lineMask;
+    const vProj = colMeanMask(vSource, roi.width, ryTop, ryBot);
+    const vLines = findPeaks1d(vProj, usedRelaxed ? 0.4 : 0.5, Math.max(10, Math.floor(pw * 0.03)));
     const vAbs = vLines.map((vx) => x1 + vx);
     if (vAbs.length >= grid.frequencies.length + 1) {
       let cells: Array<[number, number]> = [];
@@ -267,7 +295,8 @@ export async function extractMaskingTable(
   ] as const) {
     for (const [fStr, [cx1, cx2]] of Object.entries(freqCells)) {
       const f = Number(fStr);
-      const padX = Math.max(3, Math.floor((cx2 - cx1) * 0.09));
+      const padFrac = usedRelaxed ? 0.14 : 0.09;
+      const padX = Math.max(3, Math.floor((cx2 - cx1) * padFrac));
       const ccx1 = Math.max(0, Math.round(cx1) + padX);
       const ccx2 = Math.min(w, Math.round(cx2) - padX);
       if (ccx2 <= ccx1 + 3 || cy2 <= cy1 + 3) continue;
@@ -357,28 +386,53 @@ export async function extractSpeechHearingClinicA(
 
     const gray = toGrayLuma(roi);
     const bgMed = medianU8(gray);
-    const thr = Math.min(215, bgMed - 20);
-    const lineMask = new Uint8Array(roi.width * roi.height);
-    for (let i = 0; i < gray.length; i++) if (gray[i] < thr) lineMask[i] = 1;
+    const hMinDist = Math.max(12, Math.floor(h * 0.012));
+    const vMinDist = Math.max(12, Math.floor((hx2 - hx1) * 0.04));
 
-    const hProj = rowMeanMask(lineMask, roi.width, roi.height);
-    let hLines = findPeaks1d(hProj, 0.5, Math.max(12, Math.floor(h * 0.012)));
-    if (hLines.length < 4) hLines = findPeaks1d(hProj, 0.32, Math.max(12, Math.floor(h * 0.012)));
+    let hLines: number[] = [];
+    let vLines: number[] = [];
+
+    for (const [thr, morphFilter, hRunFrac] of [
+      [Math.min(215, bgMed - 20), false, 0.35],
+      [Math.min(242, bgMed - 13), true, 0.35],
+      [Math.min(246, bgMed - 9), true, 0.25],
+    ] as const) {
+      const lineMask = new Uint8Array(roi.width * roi.height);
+      for (let i = 0; i < gray.length; i++) if (gray[i] < thr) lineMask[i] = 1;
+
+      const hSrc = morphFilter
+        ? morphOpenHorizontal(lineMask, roi.width, roi.height, Math.max(20, Math.floor(roi.width * hRunFrac)))
+        : lineMask;
+      const hProj = rowMeanMask(hSrc, roi.width, roi.height);
+      let candH = findPeaks1d(hProj, morphFilter ? 0.45 : 0.5, hMinDist);
+      if (candH.length < 4) candH = findPeaks1d(hProj, morphFilter ? 0.3 : 0.32, hMinDist);
+      if (candH.length < 4) continue;
+
+      const [topLine, , , row2Bot] = candH.slice(-4);
+      const vSrc = morphFilter
+        ? morphOpenVertical(lineMask, roi.width, roi.height, Math.max(15, Math.floor((row2Bot - topLine) * 0.55)))
+        : lineMask;
+      const vProj = colMeanMask(vSrc, roi.width, topLine, row2Bot);
+      let candV = findPeaks1d(vProj, morphFilter ? 0.45 : 0.5, vMinDist);
+      if (candV.length < 7) candV = findPeaks1d(vProj, morphFilter ? 0.3 : 0.32, vMinDist);
+
+      hLines = candH;
+      vLines = candV;
+      if (candV.length >= 7) break;
+    }
+
     if (hLines.length < 4) {
       sp.needs_review = true;
       sp.review_reasons.push('어음검사 표 행 구분선을 찾지 못했습니다');
       continue;
     }
-
-    const [topLine, hdrBot, row1Bot, row2Bot] = hLines.slice(-4);
-    const vProj = colMeanMask(lineMask, roi.width, topLine, row2Bot);
-    let vLines = findPeaks1d(vProj, 0.5, Math.max(12, Math.floor((hx2 - hx1) * 0.04)));
-    if (vLines.length < 7) vLines = findPeaks1d(vProj, 0.32, Math.max(12, Math.floor((hx2 - hx1) * 0.04)));
     if (vLines.length < 7) {
       sp.needs_review = true;
       sp.review_reasons.push(`어음검사 표 열 구분선 부족 (${vLines.length})`);
       continue;
     }
+
+    const [, hdrBot, row1Bot, row2Bot] = hLines.slice(-4);
 
     const cols: Array<[number, number]> = [];
     for (let i = 0; i < vLines.length - 1; i++) cols.push([hx1 + vLines[i], hx1 + vLines[i + 1]]);
@@ -502,31 +556,54 @@ export async function extractSpeechOtosuite(
   const subY2 = Math.min(h, subY1 + Math.floor(hdrH * 12));
   const tableCrop = cropRgba(img, tx1, subY1, tw, subY2 - subY1);
   const tGray = toGrayLuma(tableCrop);
-  const hLineMask = new Uint8Array(tableCrop.width * tableCrop.height);
-  for (let i = 0; i < tGray.length; i++) if (tGray[i] < 175) hLineMask[i] = 1;
+  const tBgMed = medianU8(tGray);
 
-  const hProj = rowMeanMask(hLineMask, tableCrop.width, tableCrop.height);
-  const rowLines = findPeaks1d(hProj, 0.55, Math.max(10, Math.floor(hdrH * 0.6)));
-  const boundaries = [0, ...rowLines.filter((rl) => rl > hdrH * 0.5)];
-  const rowsY: Array<[number, number]> = [];
-  for (let i = 0; i < boundaries.length - 1; i++) {
-    const rhI = boundaries[i + 1] - boundaries[i];
-    if (rhI >= hdrH * 0.55 && rhI <= hdrH * 1.8) {
-      rowsY.push([subY1 + boundaries[i] + 2, subY1 + boundaries[i + 1] - 2]);
+  let rowsY: Array<[number, number]> = [];
+  let vLines: number[] = [];
+
+  for (const [lineThr, morphFilter] of [
+    [175, false],
+    [Math.min(238, tBgMed - 15), true],
+    [Math.min(244, tBgMed - 10), true],
+  ] as const) {
+    const hLineMask = new Uint8Array(tableCrop.width * tableCrop.height);
+    for (let i = 0; i < tGray.length; i++) if (tGray[i] < lineThr) hLineMask[i] = 1;
+
+    const hSrc = morphFilter
+      ? morphOpenHorizontal(hLineMask, tableCrop.width, tableCrop.height, Math.max(20, Math.floor(tw * 0.3)))
+      : hLineMask;
+    const hProj = rowMeanMask(hSrc, tableCrop.width, tableCrop.height);
+    const rowLines = findPeaks1d(hProj, morphFilter ? 0.4 : 0.55, Math.max(10, Math.floor(hdrH * 0.6)));
+    const boundaries = [0, ...rowLines.filter((rl) => rl > hdrH * 0.5)];
+    const candRows: Array<[number, number]> = [];
+    for (let i = 0; i < boundaries.length - 1; i++) {
+      const rhI = boundaries[i + 1] - boundaries[i];
+      if (rhI >= hdrH * 0.55 && rhI <= hdrH * 1.8) {
+        candRows.push([subY1 + boundaries[i] + 2, subY1 + boundaries[i + 1] - 2]);
+      }
     }
+    if (!candRows.length) continue;
+
+    const dataYEnd = Math.max(1, candRows[candRows.length - 1][1] - subY1);
+    const vSrc = morphFilter
+      ? morphOpenVertical(hLineMask, tableCrop.width, tableCrop.height, Math.max(12, Math.floor(dataYEnd * 0.5)))
+      : hLineMask;
+    const vProj = colMeanMask(vSrc, tableCrop.width, 0, dataYEnd);
+    let candV = findPeaks1d(vProj, morphFilter ? 0.4 : 0.55, Math.max(12, Math.floor(tw * 0.025)));
+    if (!candV.length || candV[0] > 15) candV = [0, ...candV];
+    if (candV[candV.length - 1] < tw - 15) candV.push(tw - 1);
+
+    rowsY = candRows;
+    vLines = candV;
+    if (candV.length >= 6) break;
   }
+
   if (!rowsY.length) {
     spRight.needs_review = true;
     spLeft.needs_review = true;
     spRight.review_reasons.push('OTOsuite 어음표 행을 찾지 못했습니다');
     return { right: spRight, left: spLeft };
   }
-
-  const dataYEnd = Math.max(1, rowsY[rowsY.length - 1][1] - subY1);
-  const vProj = colMeanMask(hLineMask, tableCrop.width, 0, dataYEnd);
-  let vLines = findPeaks1d(vProj, 0.55, Math.max(12, Math.floor(tw * 0.025)));
-  if (!vLines.length || vLines[0] > 15) vLines = [0, ...vLines];
-  if (vLines[vLines.length - 1] < tw - 15) vLines.push(tw - 1);
   if (vLines.length < 6) {
     spRight.needs_review = true;
     spLeft.needs_review = true;

@@ -21,12 +21,49 @@ import {
 function extractEarColorMask(
   img: RgbaImage,
   grid: GridCalibration,
+  upscaleFactor = 1,
 ): { mask: Uint8Array; distMap: Float32Array; rw: number; rh: number } {
   const [x0, y0, rw, rh] = grid.plot_rect;
   const box = cropRgba(img, x0, y0, rw, rh);
   const mask = new Uint8Array(rw * rh);
   const d = box.data;
   const isRight = grid.ear === 'right';
+
+  // When an image was upscaled from a low-res capture, antialiased halos around thin strokes
+  // widen proportionally; raise the dominance threshold relative to the plot's 95th-percentile ink
+  // so hollow symbols (O) keep their center clear and NR erasure does not leave halo artifacts.
+  let domThresh = 11;
+  if (upscaleFactor > 1.25) {
+    const hist = new Uint32Array(256);
+    let total = 0;
+    for (let i = 0; i < rw * rh; i++) {
+      const o = i * 4;
+      const r = d[o];
+      const g = d[o + 1];
+      const b = d[o + 2];
+      const dom = isRight ? r - Math.max(g, b) : b - Math.max(g, r);
+      const primary = isRight ? r : b;
+      if (dom > 11 && primary > 35) {
+        hist[Math.min(255, dom)]++;
+        total++;
+      }
+    }
+    if (total > 40) {
+      const target = Math.floor(total * 0.95);
+      let acc = 0;
+      let p95 = 11;
+      for (let v = 12; v < 256; v++) {
+        acc += hist[v];
+        if (acc >= target) {
+          p95 = v;
+          break;
+        }
+      }
+      if (p95 >= 130) {
+        domThresh = Math.max(11, Math.round(p95 * 0.3));
+      }
+    }
+  }
 
   for (let i = 0; i < rw * rh; i++) {
     const o = i * 4;
@@ -35,7 +72,7 @@ function extractEarColorMask(
     const b = d[o + 2];
     const dom = isRight ? r - Math.max(g, b) : b - Math.max(g, r);
     const primary = isRight ? r : b;
-    if (dom > 11 && primary > 35) mask[i] = 1;
+    if (dom > domThresh && primary > 35) mask[i] = 1;
   }
 
   const border = Math.max(3, Math.round(Math.min(rw, rh) * 0.009));
@@ -579,8 +616,9 @@ export function detectSymbolsForEar(
   img: RgbaImage,
   grid: GridCalibration,
   formType: FormType,
+  upscaleFactor = 1,
 ): { ac: Record<number, ThresholdPoint>; bc: Record<number, ThresholdPoint> } {
-  const { mask, distMap, rw, rh } = extractEarColorMask(img, grid);
+  const { mask, distMap, rw, rh } = extractEarColorMask(img, grid, upscaleFactor);
   const [x0, y0] = grid.plot_rect;
   const db10 = grid.db10_px;
   const acScales =
@@ -761,15 +799,17 @@ export function detectSymbolsForEar(
       if (fy < 2 || fy >= rh - 2) continue;
 
       const acAtFreq = acResults[freq];
-      const hasColocatedAc =
-        Boolean(acAtFreq && acAtFreq.threshold_db !== null && Math.abs(acAtFreq.threshold_db - db) <= 5);
+      const acDiff =
+        acAtFreq && acAtFreq.threshold_db !== null ? Math.abs(acAtFreq.threshold_db - db) : Infinity;
+      const sameDbAc = acDiff === 0;
+      const nearDbAc = acDiff === 5;
 
       let bestScore = 0;
       let bestInfo: Omit<BcCand, 'score' | 'freq' | 'db'> | null = null;
 
       for (const offR of bcOffsetRatios) {
-        if (hasColocatedAc && offR < 0.34) continue;
-        if (!hasColocatedAc && formType === 'Hearing-Clinic A' && offR > 0.45) continue;
+        if (sameDbAc && offR < 0.34) continue;
+        if (!sameDbAc && !nearDbAc && formType === 'Hearing-Clinic A' && offR > 0.45) continue;
 
         const xFeat = fx + dirSign * (offR * db10);
         if (xFeat < 2 || xFeat >= rw - 2) continue;

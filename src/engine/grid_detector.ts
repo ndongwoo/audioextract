@@ -82,65 +82,78 @@ export function detectPlotRects(img: RgbaImage): Array<[number, number, number, 
 
   const minCh = toMinChannel(roi);
   const bgMed = medianU8(minCh);
-  const thr = Math.min(215, bgMed - 22);
-
-  const dark = new Uint8Array(rw * rh);
-  for (let i = 0; i < dark.length; i++) {
-    if (minCh[i] < thr) dark[i] = 1;
-  }
-
-  // Extract ONLY long horizontal & vertical lines (completely strips axis text labels!)
   const hLen = Math.max(20, Math.floor(w * 0.08));
   const vLen = Math.max(20, Math.floor(h * 0.08));
-  const hLines = morphOpenHorizontal(dark, rw, rh, hLen);
-  const vLines = morphOpenVertical(dark, rw, rh, vLen);
-
-  const combined = new Uint8Array(rw * rh);
-  for (let i = 0; i < combined.length; i++) {
-    if (hLines[i] || vLines[i]) combined[i] = 1;
-  }
-
   const dilRad = Math.max(1, Math.round(Math.min(h, w) * 0.001));
-  const frameMask = dilateSquare(combined, rw, rh, dilRad);
-  const bboxes = connectedComponentBboxes(frameMask, rw, rh);
 
-  const candidates: Array<[number, number, number, number]> = [];
-  for (const [x, y, bw, bh] of bboxes) {
-    if (bw > w * 0.25 && bw < w * 0.48 && bh > h * 0.2 && bh < h * 0.42) {
-      const aspect = bw / Math.max(1, bh);
-      if (aspect >= 0.7 && aspect <= 1.25) {
-        const rx = x + dilRad;
-        const ry = y + dilRad + yStart;
-        const rrw = Math.max(10, bw - 2 * dilRad);
-        const rrh = Math.max(10, bh - 2 * dilRad);
-        candidates.push([rx, ry, rrw, rrh]);
-      }
+  // Try strict threshold first (high-res reports), then progressively relax for low-contrast / antialiased captures.
+  const thresholds = [
+    Math.min(215, bgMed - 22),
+    Math.min(238, bgMed - 18),
+    Math.min(242, bgMed - 12),
+  ];
+
+  let bestCandidates: Array<[number, number, number, number]> = [];
+  for (const thr of thresholds) {
+    const dark = new Uint8Array(rw * rh);
+    for (let i = 0; i < dark.length; i++) {
+      if (minCh[i] < thr) dark[i] = 1;
     }
-  }
 
-  if (candidates.length >= 2) {
-    const leftHalf = candidates.filter((r) => r[0] + r[2] * 0.5 < w * 0.52);
-    const rightHalf = candidates.filter((r) => r[0] + r[2] * 0.5 >= w * 0.48);
-    if (leftHalf.length && rightHalf.length) {
-      let bestPair: [[number, number, number, number], [number, number, number, number]] = [
-        leftHalf[0],
-        rightHalf[0],
-      ];
-      let bestCost = Infinity;
-      for (const l of leftHalf) {
-        for (const r of rightHalf) {
-          const cost = Math.abs(l[1] - r[1]) + Math.abs(l[3] - r[3]) + Math.abs(l[2] - r[2]);
-          if (cost < bestCost) {
-            bestCost = cost;
-            bestPair = [l, r];
-          }
+    // Extract ONLY long horizontal & vertical lines (completely strips axis text labels!)
+    const hLines = morphOpenHorizontal(dark, rw, rh, hLen);
+    const vLines = morphOpenVertical(dark, rw, rh, vLen);
+
+    const combined = new Uint8Array(rw * rh);
+    for (let i = 0; i < combined.length; i++) {
+      if (hLines[i] || vLines[i]) combined[i] = 1;
+    }
+
+    const frameMask = dilateSquare(combined, rw, rh, dilRad);
+    const bboxes = connectedComponentBboxes(frameMask, rw, rh);
+
+    const candidates: Array<[number, number, number, number]> = [];
+    for (const [x, y, bw, bh] of bboxes) {
+      if (bw > w * 0.25 && bw < w * 0.48 && bh > h * 0.2 && bh < h * 0.42) {
+        const aspect = bw / Math.max(1, bh);
+        if (aspect >= 0.7 && aspect <= 1.25) {
+          const rx = x + dilRad;
+          const ry = y + dilRad + yStart;
+          const rrw = Math.max(10, bw - 2 * dilRad);
+          const rrh = Math.max(10, bh - 2 * dilRad);
+          candidates.push([rx, ry, rrw, rrh]);
         }
       }
-      return bestPair.sort((a, b) => a[0] - b[0]);
+    }
+
+    if (candidates.length >= 2) {
+      const leftHalf = candidates.filter((r) => r[0] + r[2] * 0.5 < w * 0.52);
+      const rightHalf = candidates.filter((r) => r[0] + r[2] * 0.5 >= w * 0.48);
+      if (leftHalf.length && rightHalf.length) {
+        let bestPair: [[number, number, number, number], [number, number, number, number]] = [
+          leftHalf[0],
+          rightHalf[0],
+        ];
+        let bestCost = Infinity;
+        for (const l of leftHalf) {
+          for (const r of rightHalf) {
+            const cost = Math.abs(l[1] - r[1]) + Math.abs(l[3] - r[3]) + Math.abs(l[2] - r[2]);
+            if (cost < bestCost) {
+              bestCost = cost;
+              bestPair = [l, r];
+            }
+          }
+        }
+        return bestPair.sort((a, b) => a[0] - b[0]);
+      }
+    }
+
+    if (candidates.length > bestCandidates.length) {
+      bestCandidates = candidates;
     }
   }
 
-  return candidates.sort((a, b) => a[0] - b[0]);
+  return bestCandidates.sort((a, b) => a[0] - b[0]);
 }
 
 function fitHorizontalDbLines(
@@ -324,46 +337,79 @@ export function calibrateGrid(
   }
 
   const bgMed = medianU8(gray, valid);
-  const gridThresh = Math.max(120, bgMed - Math.max(18, (255 - bgMed) * 0.4 + 14));
-
   const bTrim = Math.max(2, Math.round(Math.min(rw, rh) * 0.008));
-  const vProj = new Float32Array(rw);
-  const hProj = new Float32Array(rh);
-
-  for (let cx = 0; cx < rw; cx++) {
-    let num = 0;
-    let den = 0;
-    for (let cy = bTrim; cy < rh - bTrim; cy++) {
-      const idx = cy * rw + cx;
-      if (valid[idx]) {
-        den++;
-        if (gray[idx] < gridThresh) num++;
-      }
-    }
-    vProj[cx] = num / Math.max(1, den);
-  }
-
-  for (let cy = 0; cy < rh; cy++) {
-    let num = 0;
-    let den = 0;
-    const ro = cy * rw;
-    for (let cx = bTrim; cx < rw - bTrim; cx++) {
-      const idx = ro + cx;
-      if (valid[idx]) {
-        den++;
-        if (gray[idx] < gridThresh) num++;
-      }
-    }
-    hProj[cy] = num / Math.max(1, den);
-  }
-
   const minVDist = Math.max(4, Math.round(rw * 0.022));
   const minHDist = Math.max(4, Math.round(rh * 0.025));
+  const marginV = Math.max(4, rw * 0.015);
+  const marginH = Math.max(4, rh * 0.02);
+  const countInner = (peaks: number[], margin: number, limit: number) =>
+    peaks.filter((p) => p > margin && p < limit - margin).length;
 
-  let vPeaks = find1dPeaksWeighted(vProj, 0.18, minVDist);
-  let hPeaks = find1dPeaksWeighted(hProj, 0.18, minHDist);
-  if (vPeaks.length < 8) vPeaks = find1dPeaksWeighted(vProj, 0.1, minVDist);
-  if (hPeaks.length < 10) hPeaks = find1dPeaksWeighted(hProj, 0.1, minHDist);
+  const projectLines = (gridThresh: number) => {
+    const vProj = new Float32Array(rw);
+    const hProj = new Float32Array(rh);
+
+    for (let cx = 0; cx < rw; cx++) {
+      let num = 0;
+      let den = 0;
+      for (let cy = bTrim; cy < rh - bTrim; cy++) {
+        const idx = cy * rw + cx;
+        if (valid[idx]) {
+          den++;
+          if (gray[idx] < gridThresh) num++;
+        }
+      }
+      vProj[cx] = num / Math.max(1, den);
+    }
+
+    for (let cy = 0; cy < rh; cy++) {
+      let num = 0;
+      let den = 0;
+      const ro = cy * rw;
+      for (let cx = bTrim; cx < rw - bTrim; cx++) {
+        const idx = ro + cx;
+        if (valid[idx]) {
+          den++;
+          if (gray[idx] < gridThresh) num++;
+        }
+      }
+      hProj[cy] = num / Math.max(1, den);
+    }
+
+    let vp = find1dPeaksWeighted(vProj, 0.18, minVDist);
+    let hp = find1dPeaksWeighted(hProj, 0.18, minHDist);
+    if (countInner(vp, marginV, rw) < 11) {
+      const vpLow = find1dPeaksWeighted(vProj, 0.1, minVDist);
+      if (countInner(vpLow, marginV, rw) <= 14 && countInner(vpLow, marginV, rw) > countInner(vp, marginV, rw)) {
+        vp = vpLow;
+      }
+    }
+    if (countInner(hp, marginH, rh) < 14) {
+      const hpLow = find1dPeaksWeighted(hProj, 0.1, minHDist);
+      if (countInner(hpLow, marginH, rh) <= 16 && countInner(hpLow, marginH, rh) > countInner(hp, marginH, rh)) {
+        hp = hpLow;
+      }
+    }
+    return { vPeaks: vp, hPeaks: hp };
+  };
+
+  const strictThresh = Math.max(120, bgMed - Math.max(18, (255 - bgMed) * 0.4 + 14));
+  let { vPeaks, hPeaks } = projectLines(strictThresh);
+
+  // Fallback for faint antialiased grid lines on low-resolution screenshots
+  const innerH = countInner(hPeaks, marginH, rh);
+  const innerV = countInner(vPeaks, marginV, rw);
+  if (innerH < 14 || innerV < 11) {
+    const soft = projectLines(Math.max(120, bgMed - 12));
+    const softInnerH = countInner(soft.hPeaks, marginH, rh);
+    const softInnerV = countInner(soft.vPeaks, marginV, rw);
+    if (innerH < 14 && softInnerH <= 16 && Math.abs(softInnerH - 14) < Math.abs(innerH - 14)) {
+      hPeaks = soft.hPeaks;
+    }
+    if (innerV < 11 && softInnerV <= 14 && softInnerV > innerV) {
+      vPeaks = soft.vPeaks;
+    }
+  }
 
   const hFit = fitHorizontalDbLines(hPeaks, rh);
   const vFit = fitVerticalFreqLines(vPeaks, rw, formType);

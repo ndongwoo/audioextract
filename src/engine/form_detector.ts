@@ -41,7 +41,7 @@ export async function detectFormType(
   const headerCrop = cropRgba(img, 0, 0, img.width, Math.floor(img.height * 0.26));
   const { text: headerText } = await ocr.recognizeText(headerCrop, {
     psm: 6,
-    targetHeight: Math.min(340, headerCrop.height),
+    targetHeight: 340,
     binarize: false,
   });
   const low = headerText.toLowerCase();
