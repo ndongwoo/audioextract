@@ -74,8 +74,9 @@ function medianNum(arr: number[]): number {
 
 export function detectPlotRects(img: RgbaImage): Array<[number, number, number, number]> {
   const { width: w, height: h } = img;
-  const yStart = Math.floor(h * 0.22);
-  const yEnd = Math.floor(h * 0.72);
+  // Search nearly full height so cropped screenshots (without top A4 header) work identically to full reports.
+  const yStart = 0;
+  const yEnd = Math.min(h, Math.floor(h * 0.92));
   const roi = cropRgba(img, 0, yStart, w, yEnd - yStart);
   const rw = roi.width;
   const rh = roi.height;
@@ -83,7 +84,7 @@ export function detectPlotRects(img: RgbaImage): Array<[number, number, number, 
   const minCh = toMinChannel(roi);
   const bgMed = medianU8(minCh);
   const hLen = Math.max(20, Math.floor(w * 0.08));
-  const vLen = Math.max(20, Math.floor(h * 0.08));
+  const vLen = Math.max(20, Math.floor(Math.min(w, h) * 0.08));
   const dilRad = Math.max(1, Math.round(Math.min(h, w) * 0.001));
 
   // Try strict threshold first (high-res reports), then progressively relax for low-contrast / antialiased captures.
@@ -114,9 +115,9 @@ export function detectPlotRects(img: RgbaImage): Array<[number, number, number, 
 
     const candidates: Array<[number, number, number, number]> = [];
     for (const [x, y, bw, bh] of bboxes) {
-      if (bw > w * 0.25 && bw < w * 0.48 && bh > h * 0.2 && bh < h * 0.42) {
+      if (bw > w * 0.24 && bw < w * 0.49 && bh > h * 0.18 && bh < h * 0.92) {
         const aspect = bw / Math.max(1, bh);
-        if (aspect >= 0.7 && aspect <= 1.25) {
+        if (aspect >= 0.7 && aspect <= 1.28) {
           const rx = x + dilRad;
           const ry = y + dilRad + yStart;
           const rrw = Math.max(10, bw - 2 * dilRad);
@@ -127,25 +128,27 @@ export function detectPlotRects(img: RgbaImage): Array<[number, number, number, 
     }
 
     if (candidates.length >= 2) {
-      const leftHalf = candidates.filter((r) => r[0] + r[2] * 0.5 < w * 0.52);
-      const rightHalf = candidates.filter((r) => r[0] + r[2] * 0.5 >= w * 0.48);
-      if (leftHalf.length && rightHalf.length) {
-        let bestPair: [[number, number, number, number], [number, number, number, number]] = [
-          leftHalf[0],
-          rightHalf[0],
-        ];
-        let bestCost = Infinity;
-        for (const l of leftHalf) {
-          for (const r of rightHalf) {
-            const cost = Math.abs(l[1] - r[1]) + Math.abs(l[3] - r[3]) + Math.abs(l[2] - r[2]);
-            if (cost < bestCost) {
-              bestCost = cost;
-              bestPair = [l, r];
-            }
+      // Pick the best horizontally separated, aligned pair (supports asymmetric left/right cropping too!)
+      let bestPair: [[number, number, number, number], [number, number, number, number]] | null = null;
+      let bestScore = Infinity;
+      for (let i = 0; i < candidates.length; i++) {
+        for (let j = i + 1; j < candidates.length; j++) {
+          const [a, b] = candidates[i][0] <= candidates[j][0] ? [candidates[i], candidates[j]] : [candidates[j], candidates[i]];
+          // Must not overlap horizontally
+          if (a[0] + a[2] > b[0] + Math.min(a[2], b[2]) * 0.1) continue;
+          const alignCost = Math.abs(a[1] - b[1]) + Math.abs(a[3] - b[3]) + Math.abs(a[2] - b[2]);
+          const maxDim = Math.max(a[2], a[3], b[2], b[3]);
+          if (alignCost > maxDim * 0.25) continue;
+          // Prefer well-aligned and larger plot frames over smaller boxes
+          const areaBonus = (a[2] * a[3] + b[2] * b[3]) / Math.max(1, w * h);
+          const score = alignCost / Math.max(1, maxDim) - areaBonus * 0.5;
+          if (score < bestScore) {
+            bestScore = score;
+            bestPair = [a, b];
           }
         }
-        return bestPair.sort((a, b) => a[0] - b[0]);
       }
+      if (bestPair) return bestPair;
     }
 
     if (candidates.length > bestCandidates.length) {

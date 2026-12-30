@@ -196,8 +196,11 @@ export async function extractAudiogram(
   }
 
   onProgress?.('grid');
-  // 1. Form detection + header OCR
-  const formDet = await detectFormType(workImg, ocr);
+  // 1. Detect plot frames first (form-independent, crop-invariant) so form detection can use them too
+  const rects = detectPlotRects(workImg);
+
+  // 2. Form detection + header OCR (supports both full A4 reports and cropped graph+table screenshots)
+  const formDet = await detectFormType(workImg, ocr, rects);
   result.form_type = forcedForm ?? formDet.formType;
   result.form_confidence = forcedForm ? 1 : formDet.confidence;
   if (result.form_type === 'Unknown') {
@@ -215,8 +218,7 @@ export async function extractAudiogram(
     result.review_reasons.push(`양식 판별 불확실: ${formDet.formType} (${formDet.confidence.toFixed(2)})`);
   }
 
-  // 2. Plot frame & internal log2/dB grid calibration
-  const rects = detectPlotRects(workImg);
+  // 3. Plot frame & internal log2/dB grid calibration
   if (rects.length < 2) {
     result.needs_review = true;
     result.review_reasons.push(`청력검사 그래프 영역 2개를 찾지 못했습니다 (검출 ${rects.length}개)`);
@@ -245,7 +247,7 @@ export async function extractAudiogram(
     }
   }
 
-  // 3. Symbol & NR detection (pure JS/V8, <50ms!)
+  // 4. Symbol & NR detection (pure JS/V8, <50ms!)
   onProgress?.('symbols');
   const rSym = detectSymbolsForEar(workImg, rightGrid, result.form_type, upscale);
   const lSym = detectSymbolsForEar(workImg, leftGrid, result.form_type, upscale);
@@ -254,7 +256,7 @@ export async function extractAudiogram(
   result.left.ac = lSym.ac;
   result.left.bc = lSym.bc;
 
-  // 4. Metadata, Masking tables, and Speech tables OCR
+  // 5. Metadata, Masking tables, and Speech tables OCR
   onProgress?.('ocr');
   const meta = await extractHeaderMetadata(
     workImg,
@@ -262,6 +264,7 @@ export async function extractAudiogram(
     formDet.headerText,
     ocr,
     result.debug_regions,
+    rects,
   );
   result.test_date = meta.testDate;
   result.reliability = meta.reliability;
@@ -291,7 +294,7 @@ export async function extractAudiogram(
   const speech =
     result.form_type === 'OTOsuite'
       ? await extractSpeechOtosuite(workImg, rightGrid, leftGrid, ocr, result.debug_regions)
-      : await extractSpeechHearingClinicA(workImg, rightGrid, ocr, result.debug_regions);
+      : await extractSpeechHearingClinicA(workImg, rightGrid, leftGrid, ocr, result.debug_regions);
   result.right.speech = speech.right;
   result.left.speech = speech.left;
 

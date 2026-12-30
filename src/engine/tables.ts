@@ -93,6 +93,7 @@ export async function extractHeaderMetadata(
   headerText: string,
   ocr: OcrEngine,
   debugRegions: DebugRegion[],
+  plotRects?: Array<[number, number, number, number]>,
 ): Promise<{ testDate: string | null; reliability: string | null; reasons: string[] }> {
   const { width: w, height: h } = img;
   const reasons: string[] = [];
@@ -105,59 +106,65 @@ export async function extractHeaderMetadata(
     reasons.push(`${AMBIGUOUS_DATE_REASON} (${testDate})`);
   }
 
-  let rx1: number;
-  let ry1: number;
-  let rx2: number;
-  let ry2: number;
-  if (formType === 'OTOsuite') {
-    rx1 = Math.floor(w * 0.06);
-    ry1 = Math.floor(h * 0.14);
-    rx2 = Math.floor(w * 0.26);
-    ry2 = Math.floor(h * 0.24);
-  } else {
-    rx1 = Math.floor(w * 0.45);
-    ry1 = Math.floor(h * 0.14);
-    rx2 = Math.floor(w * 0.95);
-    ry2 = Math.floor(h * 0.21);
-  }
+  // Only inspect the header Reliability box if a top header is actually present above the plots
+  const plotTop = plotRects && plotRects.length >= 2 ? Math.min(plotRects[0][1], plotRects[1][1]) : h * 0.3;
+  const hasFullHeader = plotTop > h * 0.2;
 
-  const relCrop = cropRgba(img, rx1, ry1, rx2 - rx1, ry2 - ry1);
-  const { text: relTxt } = await ocr.recognizeText(relCrop, {
-    psm: 6,
-    targetHeight: formType === 'OTOsuite' ? 140 : 110,
-    binarize: true,
-  });
-  debugRegions.push({
-    label: 'Reliability',
-    bbox: [rx1, ry1, rx2 - rx1, ry2 - ry1],
-    value: relTxt,
-    color: '#f59e0b',
-  });
-
-  for (const word of RELIABILITY_WORDS) {
-    if (relTxt.toLowerCase().includes(word.toLowerCase())) {
-      reliability = word;
-      break;
+  if (hasFullHeader) {
+    let rx1: number;
+    let ry1: number;
+    let rx2: number;
+    let ry2: number;
+    if (formType === 'OTOsuite') {
+      rx1 = Math.floor(w * 0.06);
+      ry1 = Math.floor(h * 0.14);
+      rx2 = Math.floor(w * 0.26);
+      ry2 = Math.floor(h * 0.24);
+    } else {
+      rx1 = Math.floor(w * 0.45);
+      ry1 = Math.floor(h * 0.14);
+      rx2 = Math.floor(w * 0.95);
+      ry2 = Math.floor(h * 0.21);
     }
-  }
-  if (!reliability && formType === 'OTOsuite') {
-    // Low-res OTOsuite captures can lose faint text inside the bordered box; retry inner white area unbinarized.
-    const innerRel = cropRgba(
-      img,
-      Math.floor(w * 0.09),
-      Math.floor(h * 0.17),
-      Math.floor(w * 0.14),
-      Math.floor(h * 0.05),
-    );
-    const { text: innerTxt } = await ocr.recognizeText(innerRel, {
-      psm: 7,
-      targetHeight: 80,
-      binarize: false,
+
+    const relCrop = cropRgba(img, rx1, ry1, rx2 - rx1, ry2 - ry1);
+    const { text: relTxt } = await ocr.recognizeText(relCrop, {
+      psm: 6,
+      targetHeight: formType === 'OTOsuite' ? 140 : 110,
+      binarize: true,
     });
+    debugRegions.push({
+      label: 'Reliability',
+      bbox: [rx1, ry1, rx2 - rx1, ry2 - ry1],
+      value: relTxt,
+      color: '#f59e0b',
+    });
+
     for (const word of RELIABILITY_WORDS) {
-      if (innerTxt.toLowerCase().includes(word.toLowerCase())) {
+      if (relTxt.toLowerCase().includes(word.toLowerCase())) {
         reliability = word;
         break;
+      }
+    }
+    if (!reliability && formType === 'OTOsuite') {
+      // Low-res OTOsuite captures can lose faint text inside the bordered box; retry inner white area unbinarized.
+      const innerRel = cropRgba(
+        img,
+        Math.floor(w * 0.09),
+        Math.floor(h * 0.17),
+        Math.floor(w * 0.14),
+        Math.floor(h * 0.05),
+      );
+      const { text: innerTxt } = await ocr.recognizeText(innerRel, {
+        psm: 7,
+        targetHeight: 80,
+        binarize: false,
+      });
+      for (const word of RELIABILITY_WORDS) {
+        if (innerTxt.toLowerCase().includes(word.toLowerCase())) {
+          reliability = word;
+          break;
+        }
       }
     }
   }
@@ -170,28 +177,37 @@ export async function extractHeaderMetadata(
     }
   }
 
-  // Fallback for low-res OTOsuite: read white date text on the dark-navy RIGHT/LEFT plot banner
+  // Fallback for low-res or cropped OTOsuite: read white date text on the dark-navy RIGHT/LEFT plot banners
   if (!testDate && formType === 'OTOsuite') {
-    const banner = cropRgba(
-      img,
-      Math.floor(w * 0.08),
-      Math.floor(h * 0.245),
-      Math.floor(w * 0.42),
-      Math.floor(h * 0.035),
-    );
-    const invData = new Uint8ClampedArray(banner.data.length);
-    for (let i = 0; i < banner.data.length; i += 4) {
-      invData[i] = 255 - banner.data[i];
-      invData[i + 1] = 255 - banner.data[i + 1];
-      invData[i + 2] = 255 - banner.data[i + 2];
-      invData[i + 3] = 255;
+    const bannerBoxes: Array<[number, number, number, number]> =
+      plotRects && plotRects.length >= 2
+        ? plotRects.map(([px, py, pw, ph]) => {
+            const by1 = Math.max(0, py - Math.round(ph * 0.22));
+            const by2 = Math.max(by1 + 4, py - Math.round(ph * 0.05));
+            return [Math.max(0, px - Math.round(pw * 0.08)), by1, Math.min(w, pw + Math.round(pw * 0.16)), by2 - by1];
+          })
+        : [[Math.floor(w * 0.08), Math.floor(h * 0.245), Math.floor(w * 0.42), Math.floor(h * 0.035)]];
+
+    for (const [bx, by, bw, bh] of bannerBoxes) {
+      if (bw < 20 || bh < 6) continue;
+      const banner = cropRgba(img, bx, by, bw, bh);
+      const invData = new Uint8ClampedArray(banner.data.length);
+      for (let i = 0; i < banner.data.length; i += 4) {
+        invData[i] = 255 - banner.data[i];
+        invData[i + 1] = 255 - banner.data[i + 1];
+        invData[i + 2] = 255 - banner.data[i + 2];
+        invData[i + 3] = 255;
+      }
+      const { text: banTxt } = await ocr.recognizeText(
+        { width: banner.width, height: banner.height, data: invData },
+        { psm: 7, targetHeight: 70, binarize: false },
+      );
+      const banFound = findTestDate(banTxt);
+      if (banFound.date) {
+        testDate = banFound.date;
+        break;
+      }
     }
-    const { text: banTxt } = await ocr.recognizeText(
-      { width: banner.width, height: banner.height, data: invData },
-      { psm: 7, targetHeight: 70, binarize: false },
-    );
-    const banFound = findTestDate(banTxt);
-    if (banFound.date) testDate = banFound.date;
   }
 
   return { testDate, reliability, reasons };
@@ -425,12 +441,25 @@ function validateSpeechRanges(sp: SpeechResult): void {
 export async function extractSpeechHearingClinicA(
   img: RgbaImage,
   rightGrid: GridCalibration,
+  leftGrid: GridCalibration,
   ocr: OcrEngine,
   debugRegions: DebugRegion[],
 ): Promise<{ right: SpeechResult; left: SpeechResult }> {
   const { width: w, height: h } = img;
-  const yStart = Math.max(rightGrid.plot_rect[1] + rightGrid.plot_rect[3], Math.floor(h * 0.78));
-  const yEnd = Math.min(h, Math.floor(h * 0.96));
+  const pyBot = Math.max(
+    rightGrid.plot_rect[1] + rightGrid.plot_rect[3],
+    leftGrid.plot_rect[1] + leftGrid.plot_rect[3],
+  );
+  const ph = rightGrid.plot_rect[3];
+  const yStart = Math.min(h - 1, pyBot + Math.floor(ph * 0.3));
+  const yEnd = Math.min(h, pyBot + Math.floor(ph * 1.0));
+  const rRight = rightGrid.plot_rect[0] + rightGrid.plot_rect[2];
+  const lLeft = leftGrid.plot_rect[0];
+  const gap = Math.max(0, lLeft - rRight);
+  // Left plot's Y-axis labels sit inside the gap to the left of lLeft (~70% of gap),
+  // so the true boundary between the Right and Left speech tables is at rRight + 0.30 * gap.
+  const splitX = Math.round(rRight + gap * 0.3);
+  const padSide = Math.max(4, Math.round(gap * 0.06));
 
   const res: Record<'right' | 'left', SpeechResult> = {
     right: createEmptySpeech(),
@@ -438,8 +467,8 @@ export async function extractSpeechHearingClinicA(
   };
 
   const halves: Array<['right' | 'left', number, number]> = [
-    ['right', Math.floor(w * 0.02), Math.floor(w * 0.505)],
-    ['left', Math.floor(w * 0.495), Math.floor(w * 0.98)],
+    ['right', 0, Math.min(w, splitX + padSide)],
+    ['left', Math.max(0, splitX - padSide), w],
   ];
 
   for (const [ear, hx1, hx2] of halves) {
@@ -576,10 +605,22 @@ export async function extractSpeechOtosuite(
     leftGrid.plot_rect[1] + leftGrid.plot_rect[3],
   );
   const ph = rightGrid.plot_rect[3];
-  const yStart = pyBot + Math.floor(ph * 0.13);
-  const yEnd = Math.min(h, Math.floor(h * 0.86));
-  const xStart = Math.max(0, Math.floor(w * 0.05));
-  const xEnd = Math.min(w, Math.floor(w * 0.94));
+  const yStart = pyBot + Math.floor(ph * 0.12);
+  const yEnd = Math.min(h, pyBot + Math.floor(ph * 1.15));
+  const xStart = Math.max(
+    0,
+    Math.min(
+      rightGrid.plot_rect[0] - Math.floor(rightGrid.plot_rect[2] * 0.14),
+      Math.floor(w * 0.02),
+    ),
+  );
+  const xEnd = Math.min(
+    w,
+    Math.max(
+      leftGrid.plot_rect[0] + leftGrid.plot_rect[2] + Math.floor(leftGrid.plot_rect[2] * 0.14),
+      Math.floor(w * 0.98),
+    ),
+  );
 
   const spRight = createEmptySpeech();
   const spLeft = createEmptySpeech();
@@ -677,9 +718,11 @@ export async function extractSpeechOtosuite(
     if (!candV.length || candV[0] > 15) candV = [0, ...candV];
     if (candV[candV.length - 1] < tw - 15) candV.push(tw - 1);
 
-    rowsY = candRows;
-    vLines = candV;
-    if (candV.length >= 6) break;
+    if (candV.length > vLines.length) {
+      rowsY = candRows;
+      vLines = candV;
+    }
+    if (candV.length >= 9) break;
   }
 
   if (!rowsY.length) {

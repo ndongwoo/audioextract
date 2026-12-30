@@ -127,4 +127,52 @@ describe('Synthetic audiogram calibration and symbol detection (CI-safe)', () =>
     expect(res.left.ac[500]?.pixel_x).toBeGreaterThan(smallW * 0.5);
     expect(formatEmrText(res, 'basic')).toBe('-/30, -/30');
   });
+
+  it('auto-detects and extracts tightly cropped reports without top A4 header', async () => {
+    const full = buildSyntheticReport();
+    // Crop tightly around the two plots (strip top header & bottom margins)
+    const cropY = Math.floor(full.height * 0.28);
+    const cropH = Math.floor(full.height * 0.42);
+    const cropped: RgbaImage = {
+      width: full.width,
+      height: cropH,
+      data: full.data.slice(cropY * full.width * 4, (cropY + cropH) * full.width * 4),
+    };
+    // Color the two plot outer borders red (Right) and blue (Left) like OTOsuite
+    const rects = detectPlotRects(cropped);
+    expect(rects.length).toBe(2);
+    const paintBorder = (rect: [number, number, number, number], r: number, g: number, b: number) => {
+      const [rx, ry, rw, rh] = rect;
+      for (let x = rx; x < rx + rw; x++) {
+        for (const y of [ry, ry + 1, ry + rh - 2, ry + rh - 1]) {
+          const o = (y * cropped.width + x) * 4;
+          cropped.data[o] = r;
+          cropped.data[o + 1] = g;
+          cropped.data[o + 2] = b;
+        }
+      }
+      for (let y = ry; y < ry + rh; y++) {
+        for (const x of [rx, rx + 1, rx + rw - 2, rx + rw - 1]) {
+          const o = (y * cropped.width + x) * 4;
+          cropped.data[o] = r;
+          cropped.data[o + 1] = g;
+          cropped.data[o + 2] = b;
+        }
+      }
+    };
+    paintBorder(rects[0], 210, 40, 40);
+    paintBorder(rects[1], 40, 60, 210);
+
+    const stubOcr = {
+      recognizeText: async () => ({ text: '', confidence: 0 }),
+      recognizeNumberCell: async () => ({ value: null, confidence: 1, raw: '', unread: false }),
+      terminate: async () => {},
+    } as unknown as OcrEngine;
+
+    // Auto-detect form without forcedForm!
+    const res = await extractAudiogram(cropped, 'cropped-otosuite.png', stubOcr);
+    expect(res.form_type).toBe('OTOsuite');
+    expect(res.grids.right).toBeDefined();
+    expect(res.grids.left).toBeDefined();
+  });
 });
