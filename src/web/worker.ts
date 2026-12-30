@@ -30,10 +30,16 @@ self.onmessage = async (ev: MessageEvent<ToWorker>) => {
       height: msg.height,
       data: new Uint8ClampedArray(msg.rgbaBuffer),
     };
-    const result = await extractAudiogram(rgba, msg.fileName, ocr, (stage) => {
-      const p: FromWorker = { type: 'progress', jobId: msg.jobId, stage };
-      self.postMessage(p);
-    });
+    const result = await extractAudiogram(
+      rgba,
+      msg.fileName,
+      ocr,
+      (stage) => {
+        const p: FromWorker = { type: 'progress', jobId: msg.jobId, stage };
+        self.postMessage(p);
+      },
+      msg.forcedForm,
+    );
     const out: FromWorker = { type: 'result', jobId: msg.jobId, result };
     self.postMessage(out);
   } catch (err) {

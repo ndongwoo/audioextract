@@ -8,6 +8,8 @@ import {
   collectReviewItems,
   createEmptyEar,
   type EarResult,
+  type FormType,
+  type ThresholdPoint,
 } from './models.ts';
 import type { OcrEngine } from './ocr.ts';
 import { detectSymbolsForEar } from './symbols.ts';
@@ -19,6 +21,23 @@ import {
 } from './tables.ts';
 
 export type ProgressStage = 'read' | 'grid' | 'symbols' | 'ocr' | 'done';
+
+function flagUncertainMasking(
+  label: string,
+  points: Record<number, ThresholdPoint>,
+  uncertain: Record<number, string>,
+  topReviewReasons: string[],
+): void {
+  for (const [fStr, reason] of Object.entries(uncertain)) {
+    const pt = points[Number(fStr)];
+    if (pt) {
+      pt.needs_review = true;
+      pt.review_reasons.push(reason);
+    } else {
+      topReviewReasons.push(`${label} ${fStr}Hz ${reason}`);
+    }
+  }
+}
 
 function crossValidateEar(earRes: EarResult, topReviewReasons: string[]): void {
   const side = earRes.ear === 'right' ? 'R' : 'L';
@@ -92,6 +111,8 @@ export async function extractAudiogram(
   sourceName: string,
   ocr: OcrEngine,
   onProgress?: (stage: ProgressStage) => void,
+  /** Form chosen by the user; replaces automatic detection. */
+  forcedForm?: FormType,
 ): Promise<AudiogramResult> {
   const t0 = performance.now();
 
@@ -115,9 +136,19 @@ export async function extractAudiogram(
   onProgress?.('grid');
   // 1. Form detection + header OCR
   const formDet = await detectFormType(img, ocr);
-  result.form_type = formDet.formType;
-  result.form_confidence = formDet.confidence;
-  if (formDet.formType === 'Unknown' || formDet.confidence < 0.5) {
+  result.form_type = forcedForm ?? formDet.formType;
+  result.form_confidence = forcedForm ? 1 : formDet.confidence;
+  if (result.form_type === 'Unknown') {
+    // Symbol sizes differ per form: guessing them reports BC / NR marks that are not there.
+    result.needs_review = true;
+    result.review_reasons.push(
+      '양식을 판별하지 못해 추출을 중단했습니다. 기본 정보에서 양식을 선택하면 다시 추출합니다',
+    );
+    result.processing_time_ms = performance.now() - t0;
+    onProgress?.('done');
+    return result;
+  }
+  if (result.form_confidence < 0.5) {
     result.needs_review = true;
     result.review_reasons.push(`양식 판별 불확실: ${formDet.formType} (${formDet.confidence.toFixed(2)})`);
   }
@@ -183,6 +214,14 @@ export async function extractAudiogram(
   result.right.masking_table_bc = rMask.bc;
   result.left.masking_table_ac = lMask.ac;
   result.left.masking_table_bc = lMask.bc;
+
+  for (const [side, ear, mask] of [
+    ['R', result.right, rMask],
+    ['L', result.left, lMask],
+  ] as const) {
+    flagUncertainMasking(`${side} AC`, ear.ac, mask.uncertain_ac, result.review_reasons);
+    flagUncertainMasking(`${side} BC`, ear.bc, mask.uncertain_bc, result.review_reasons);
+  }
 
   crossValidateEar(result.right, result.review_reasons);
   crossValidateEar(result.left, result.review_reasons);

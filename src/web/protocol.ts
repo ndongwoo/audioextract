@@ -1,6 +1,6 @@
 /** Message protocol between main UI thread and the offline extraction Web Worker. */
 
-import type { AudiogramResult } from '../engine/models.ts';
+import type { AudiogramResult, FormType } from '../engine/models.ts';
 import type { ProgressStage } from '../engine/pipeline.ts';
 
 export type ToWorker = {
@@ -11,6 +11,8 @@ export type ToWorker = {
   height: number;
   rgbaBuffer: ArrayBuffer;
   baseUrl: string;
+  /** Form chosen by the user; omitted for automatic detection. */
+  forcedForm?: FormType;
 };
 
 export type FromWorker =
