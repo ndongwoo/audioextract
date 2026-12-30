@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!--
+      100% 브라우저 오프라인 실행: 외부 네트워크 요청이 전혀 없다(런타임 CDN 없음).
+      Tesseract.js WASM 코어 및 영문 학습 데이터도 같은 출처(./tesseract/)에서 로드한다.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' data: blob:; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <title>청력검사 결과 자동 추출 — AudioExtract</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="./src/web/korl.css" />
+    <link rel="stylesheet" href="./src/web/style.css" />
+  </head>
+  <body>
+    <div class="korl-bar">
+      <div class="korl-bar-in">
+        <span><span class="korl-name">이비인후과</span> <span class="korl-unit">EMR 청력검사 추출 도구</span></span>
+        <span class="korl-unit">100% 브라우저 오프라인 실행 · 외부 전송 없음</span>
+      </div>
+    </div>
+
+    <header class="top">
+      <h1>청력검사 결과 자동 추출 <span class="tag">AudioExtract</span></h1>
+      <p class="sub">이비인후과 EMR 청력검사 결과 이미지(Hearing-Clinic A · OTOsuite)에서 순음청력검사 및 어음청력검사 결과를 이 컴퓨터의 브라우저에서 바로 추출합니다.</p>
+    </header>
+
+    <main>
+      <section class="notice" aria-label="안내">
+        <p><strong>이미지는 이 컴퓨터의 브라우저 안에서만 처리되며 외부 서버로 전송되지 않습니다. 서버가 없습니다.</strong></p>
+        <p class="small">EMR 화면을 캡처해 <strong>Ctrl+V</strong>로 바로 붙여넣거나, 저장된 이미지 파일을 아래 상자로 끌어 놓으세요. 노란색으로 표시된 '검토 필요' 항목은 반드시 원본 이미지와 대조해 확인하세요.</p>
+      </section>
+
+      <section class="card" id="input-card">
+        <h2>1. 이미지 입력</h2>
+        <label class="drop" id="drop">
+          <input type="file" id="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/tiff,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff" multiple />
+          <span class="drop-main">여기에 청력검사 이미지를 끌어 놓거나, 클릭해 선택하거나, Ctrl+V로 붙여넣으세요</span>
+          <span class="drop-sub" id="file-name">PNG · JPG · WebP · BMP 지원 · 여러 이미지를 한 번에 끌어 놓으면 일괄 처리됩니다</span>
+        </label>
+
+        <div class="row">
+          <button type="button" class="btn primary" id="paste-btn">클립보드에서 붙여넣기 (Ctrl+V)</button>
+          <button type="button" class="btn secondary" id="start" disabled>다시 추출</button>
+          <label class="check"><input type="checkbox" id="auto-run" checked /> 파일 드롭 · 붙여넣기 시 즉시 추출</label>
+          <span class="status" id="input-status"></span>
+        </div>
+      </section>
+
+      <section class="card hidden" id="progress-card" aria-live="polite">
+        <h2>2. 진행 <span class="small" id="batch-progress"></span></h2>
+        <ol class="steps" id="steps">
+          <li data-step="read">이미지 읽기</li>
+          <li data-step="grid">양식·격자 보정</li>
+          <li data-step="symbols">기호·NR 검출</li>
+          <li data-step="ocr">차폐·어음 OCR</li>
+          <li data-step="done">완료</li>
+        </ol>
+        <div class="bar"><div class="bar-fill" id="bar"></div></div>
+      </section>
+
+      <section class="card hidden" id="result-card">
+        <h2>3. 결과</h2>
+
+        <div class="batch-bar hidden" id="batch-bar" role="tablist" aria-label="처리된 이미지 목록"></div>
+
+        <div id="summary"></div>
+
+        <div class="row downloads">
+          <button type="button" class="btn primary" id="copy-emr">EMR 텍스트 복사</button>
+          <button type="button" class="btn secondary" id="dl-csv">CSV 내려받기</button>
+          <button type="button" class="btn secondary" id="dl-json">JSON 내려받기</button>
+          <button type="button" class="btn ghost" id="print">인쇄(PDF로 저장)</button>
+          <button type="button" class="btn ghost" id="clear-result" title="화면에 표시된 이미지와 추출 결과를 브라우저 메모리에서 지웁니다">결과 지우기</button>
+          <span class="status ok" id="copy-status"></span>
+        </div>
+
+        <div class="emr-section">
+          <div class="section-head">
+            <div class="emr-head-left">
+              <h3>EMR 입력용 요약 텍스트</h3>
+              <label class="emr-fmt-wrap">
+                <span class="small">포맷</span>
+                <select id="emr-format" class="emr-format-select" aria-label="EMR 요약 포맷 선택"></select>
+              </label>
+            </div>
+            <span class="small" id="emr-format-desc">아래 표나 기본 정보를 수정하면 실시간으로 반영됩니다</span>
+          </div>
+          <textarea id="emr-text" class="emr-box compact" rows="2" spellcheck="false"></textarea>
+        </div>
+
+        <div class="workspace">
+          <div class="viewer-panel">
+            <div class="section-head">
+              <h3>원본 / 인식 Overlay 확인</h3>
+              <div class="viewer-tools">
+                <label class="check"><input type="checkbox" id="toggle-overlay" checked /> Overlay 표시</label>
+                <button type="button" class="btn ghost small-btn" id="zoom-out">축소 -</button>
+                <button type="button" class="btn ghost small-btn" id="zoom-fit">맞춤</button>
+                <button type="button" class="btn ghost small-btn" id="zoom-in">확대 +</button>
+              </div>
+            </div>
+            <div class="canvas-scroll" id="canvas-scroll">
+              <canvas id="preview-canvas"></canvas>
+            </div>
+          </div>
+
+          <div class="editor-panel">
+            <h3>검사 기본 정보 (수동 수정 가능)</h3>
+            <div class="meta-edit">
+              <label>
+                <span>양식</span>
+                <select id="meta-form">
+                  <option value="Hearing-Clinic A">Hearing-Clinic A</option>
+                  <option value="OTOsuite">OTOsuite</option>
+                  <option value="Unknown">Unknown</option>
+                </select>
+              </label>
+              <label>
+                <span>검사일</span>
+                <input type="text" id="meta-date" placeholder="YYYY-MM-DD" />
+              </label>
+              <label>
+                <span>신뢰도</span>
+                <input type="text" id="meta-rel" placeholder="Good / Fair / Poor" />
+              </label>
+            </div>
+
+            <div class="ear-tabs" role="tablist">
+              <button type="button" class="tab-btn active" data-ear="right">우측 순음 (Right)</button>
+              <button type="button" class="tab-btn" data-ear="left">좌측 순음 (Left)</button>
+              <button type="button" class="tab-btn" data-ear="speech">어음청력검사 (Speech)</button>
+            </div>
+
+            <div id="tab-right" class="table-wrap"></div>
+            <div id="tab-left" class="table-wrap hidden"></div>
+            <div id="tab-speech" class="table-wrap hidden"></div>
+          </div>
+        </div>
+
+        <div id="findings"></div>
+      </section>
+    </main>
+
+    <footer class="foot small">
+      본 도구는 EMR 기록 입력을 보조하는 오프라인 도구이며 최종 판독·기록 책임은 의료진에게 있습니다. 앱 버전: <span id="app-version"></span>
+    </footer>
+    <script type="module" src="./src/web/main.ts"></script>
+  </body>
+</html>

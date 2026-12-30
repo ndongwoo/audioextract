@@ -1,0 +1,563 @@
+/** Metadata, masking-level (dB EM) table, and speech audiometry table extractors. */
+
+import { cropRgba, medianU8, type RgbaImage, toGrayLuma } from './image.ts';
+import {
+  createEmptySpeech,
+  type DebugRegion,
+  type FormType,
+  type GridCalibration,
+  type SpeechResult,
+} from './models.ts';
+import { hasInk, type OcrEngine } from './ocr.ts';
+
+const DATE_RE = /(20\d{2})[-./](\d{1,2})[-./](\d{1,2})/;
+const RELIABILITY_WORDS = ['Good', 'Fair', 'Poor', 'Excellent', 'Questionable'];
+
+function findPeaks1d(arr: Float32Array, thresh: number, minDist: number): number[] {
+  const groups: number[][] = [];
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] > thresh) {
+      const last = groups[groups.length - 1];
+      if (!last || i - last[last.length - 1] > minDist) groups.push([i]);
+      else last.push(i);
+    }
+  }
+  return groups.map((g) => Math.round(g.reduce((a, b) => a + b, 0) / g.length));
+}
+
+function rowMeanMask(mask: Uint8Array, w: number, h: number): Float32Array {
+  const out = new Float32Array(h);
+  for (let y = 0; y < h; y++) {
+    let s = 0;
+    const ro = y * w;
+    for (let x = 0; x < w; x++) s += mask[ro + x];
+    out[y] = s / Math.max(1, w);
+  }
+  return out;
+}
+
+function colMeanMask(mask: Uint8Array, w: number, y1: number, y2: number): Float32Array {
+  const out = new Float32Array(w);
+  const span = Math.max(1, y2 - y1);
+  for (let x = 0; x < w; x++) {
+    let s = 0;
+    for (let y = y1; y < y2; y++) s += mask[y * w + x];
+    out[x] = s / span;
+  }
+  return out;
+}
+
+export async function extractHeaderMetadata(
+  img: RgbaImage,
+  formType: FormType,
+  headerText: string,
+  ocr: OcrEngine,
+  debugRegions: DebugRegion[],
+): Promise<{ testDate: string | null; reliability: string | null; reasons: string[] }> {
+  const { width: w, height: h } = img;
+  const reasons: string[] = [];
+  let testDate: string | null = null;
+  let reliability: string | null = null;
+
+  const mDate = DATE_RE.exec(headerText);
+  if (mDate) {
+    const yr = Number(mDate[1]);
+    const mo = Number(mDate[2]);
+    const dy = Number(mDate[3]);
+    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+      testDate = `${String(yr).padStart(4, '0')}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+    }
+  }
+
+  let rx1: number;
+  let ry1: number;
+  let rx2: number;
+  let ry2: number;
+  if (formType === 'OTOsuite') {
+    rx1 = Math.floor(w * 0.06);
+    ry1 = Math.floor(h * 0.14);
+    rx2 = Math.floor(w * 0.26);
+    ry2 = Math.floor(h * 0.24);
+  } else {
+    rx1 = Math.floor(w * 0.45);
+    ry1 = Math.floor(h * 0.14);
+    rx2 = Math.floor(w * 0.95);
+    ry2 = Math.floor(h * 0.21);
+  }
+
+  const relCrop = cropRgba(img, rx1, ry1, rx2 - rx1, ry2 - ry1);
+  const { text: relTxt } = await ocr.recognizeText(relCrop, {
+    psm: 6,
+    targetHeight: formType === 'OTOsuite' ? 140 : 110,
+    binarize: true,
+  });
+  debugRegions.push({
+    label: 'Reliability',
+    bbox: [rx1, ry1, rx2 - rx1, ry2 - ry1],
+    value: relTxt,
+    color: '#f59e0b',
+  });
+
+  for (const word of RELIABILITY_WORDS) {
+    if (relTxt.toLowerCase().includes(word.toLowerCase())) {
+      reliability = word;
+      break;
+    }
+  }
+  if (!reliability) {
+    for (const word of RELIABILITY_WORDS) {
+      if (headerText.toLowerCase().includes(word.toLowerCase())) {
+        reliability = word;
+        break;
+      }
+    }
+  }
+
+  if (!testDate) reasons.push('검사일을 인식하지 못했습니다');
+  if (!reliability) reasons.push('검사 신뢰도(Reliability)를 인식하지 못했습니다');
+  return { testDate, reliability, reasons };
+}
+
+function freqSpanCells(grid: GridCalibration): Record<number, [number, number]> {
+  const freqs = grid.frequencies;
+  const xs = freqs.map((f) => grid.freq_x[f]);
+  const [px, , pw] = grid.plot_rect;
+  const minX = px + 4;
+  const maxX = px + pw - 4;
+  const spans: Record<number, [number, number]> = {};
+  for (let i = 0; i < freqs.length; i++) {
+    const rawLeft = i === 0 ? xs[i] - (xs[i + 1] - xs[i]) * 0.45 : (xs[i - 1] + xs[i]) * 0.5;
+    const rawRight =
+      i === freqs.length - 1 ? xs[i] + (xs[i] - xs[i - 1]) * 0.45 : (xs[i] + xs[i + 1]) * 0.5;
+    spans[freqs[i]] = [
+      Math.round(Math.max(minX, rawLeft)),
+      Math.round(Math.min(maxX, rawRight)),
+    ];
+  }
+  return spans;
+}
+
+export async function extractMaskingTable(
+  img: RgbaImage,
+  grid: GridCalibration,
+  formType: FormType,
+  ocr: OcrEngine,
+  debugRegions: DebugRegion[],
+): Promise<{ ac: Record<number, number>; bc: Record<number, number> }> {
+  const { width: w, height: h } = img;
+  const [px, py, pw, ph] = grid.plot_rect;
+  const y1 = py + ph + Math.floor(ph * 0.04);
+  const y2 = Math.min(h, py + ph + Math.floor(ph * 0.36));
+  const x1 = Math.max(0, px - Math.floor(pw * 0.03));
+  const x2 = Math.min(w, px + pw + Math.floor(pw * 0.03));
+
+  const roi = cropRgba(img, x1, y1, x2 - x1, y2 - y1);
+  if (roi.width <= 0 || roi.height <= 0) return { ac: {}, bc: {} };
+
+  const gray = toGrayLuma(roi);
+  const bgMed = medianU8(gray);
+  const thr = Math.min(215, bgMed - 18);
+  const lineMask = new Uint8Array(roi.width * roi.height);
+  for (let i = 0; i < gray.length; i++) if (gray[i] < thr) lineMask[i] = 1;
+
+  const hProj = rowMeanMask(lineMask, roi.width, roi.height);
+  const minDist = Math.max(8, Math.floor(ph * 0.025));
+  let hLines = findPeaks1d(hProj, 0.5, minDist);
+  if (hLines.length < 3) hLines = findPeaks1d(hProj, 0.35, minDist);
+
+  let rowBounds: [number, number, number] | null = null;
+  if (hLines.length >= 3) {
+    let bestDiff = Infinity;
+    for (let i = 0; i < hLines.length - 2; i++) {
+      const r1 = hLines[i + 1] - hLines[i];
+      const r2 = hLines[i + 2] - hLines[i + 1];
+      if (r1 >= Math.max(10, Math.floor(ph * 0.035)) && r2 >= Math.max(10, Math.floor(ph * 0.035))) {
+        const diff = Math.abs(r1 - r2);
+        if (diff < Math.max(7, Math.floor(ph * 0.02)) && diff < bestDiff) {
+          bestDiff = diff;
+          rowBounds = [hLines[i], hLines[i + 1], hLines[i + 2]];
+        }
+      }
+    }
+  }
+  if (!rowBounds) return { ac: {}, bc: {} };
+
+  const [ryTop, ryMid, ryBot] = rowBounds;
+  const rowH = Math.max(10, Math.min(ryMid - ryTop, ryBot - ryMid));
+  const vPad = Math.max(4, Math.round(rowH * 0.14));
+  const acY1 = y1 + ryTop + vPad;
+  const acY2 = y1 + ryMid - vPad;
+  const bcY1 = y1 + ryMid + vPad;
+  const bcY2 = y1 + ryBot - vPad;
+
+  let freqCells: Record<number, [number, number]> = {};
+  if (formType === 'Hearing-Clinic A') {
+    const vProj = colMeanMask(lineMask, roi.width, ryTop, ryBot);
+    const vLines = findPeaks1d(vProj, 0.5, Math.max(10, Math.floor(pw * 0.03)));
+    const vAbs = vLines.map((vx) => x1 + vx);
+    if (vAbs.length >= grid.frequencies.length + 1) {
+      let cells: Array<[number, number]> = [];
+      for (let i = 0; i < vAbs.length - 1; i++) cells.push([vAbs[i], vAbs[i + 1]]);
+      cells = cells.filter((c) => c[1] > px - 10 && c[0] < px + pw + 10);
+      if (cells.length === grid.frequencies.length) {
+        grid.frequencies.forEach((f, idx) => {
+          freqCells[f] = cells[idx];
+        });
+      } else {
+        for (const f of grid.frequencies) {
+          const fx = grid.freq_x[f];
+          const matching = cells.filter((c) => c[0] - 5 <= fx && fx <= c[1] + 5);
+          if (matching.length) {
+            matching.sort((a, b) => Math.abs((a[0] + a[1]) * 0.5 - fx) - Math.abs((b[0] + b[1]) * 0.5 - fx));
+            freqCells[f] = matching[0];
+          }
+        }
+      }
+    } else {
+      freqCells = freqSpanCells(grid);
+    }
+  } else {
+    freqCells = freqSpanCells(grid);
+  }
+
+  const acMasking: Record<number, number> = {};
+  const bcMasking: Record<number, number> = {};
+
+  for (const [condName, cy1, cy2, target] of [
+    ['AC', acY1, acY2, acMasking],
+    ['BC', bcY1, bcY2, bcMasking],
+  ] as const) {
+    for (const [fStr, [cx1, cx2]] of Object.entries(freqCells)) {
+      const f = Number(fStr);
+      const padX = Math.max(3, Math.floor((cx2 - cx1) * 0.09));
+      const ccx1 = Math.max(0, Math.round(cx1) + padX);
+      const ccx2 = Math.min(w, Math.round(cx2) - padX);
+      if (ccx2 <= ccx1 + 3 || cy2 <= cy1 + 3) continue;
+      const crop = cropRgba(img, ccx1, cy1, ccx2 - ccx1, cy2 - cy1);
+      if (!hasInk(crop, 0.1)) continue;
+      const { value } = await ocr.recognizeNumberCell(crop, false, false);
+      if (value !== null) {
+        const ival = Math.round(value);
+        if (ival >= 0 && ival <= 120) {
+          target[f] = ival;
+          debugRegions.push({
+            label: `${grid.ear[0].toUpperCase()}_M_${condName}_${f}`,
+            bbox: [ccx1, cy1, ccx2 - ccx1, cy2 - cy1],
+            value: String(ival),
+            color: '#0284c7',
+          });
+        }
+      }
+    }
+  }
+
+  return { ac: acMasking, bc: bcMasking };
+}
+
+function validateSpeechRanges(sp: SpeechResult): void {
+  if (sp.srt_db !== null && (sp.srt_db < -10 || sp.srt_db > 120)) {
+    sp.needs_review = true;
+    sp.review_reasons.push(`SRT 범위 이상 (${sp.srt_db} dB)`);
+  }
+  if (sp.wrs_percent !== null && (sp.wrs_percent < 0 || sp.wrs_percent > 100)) {
+    sp.needs_review = true;
+    sp.review_reasons.push(`WRS% 범위 이상 (${sp.wrs_percent}%)`);
+  }
+  if (sp.wrs_level_db !== null && (sp.wrs_level_db < -10 || sp.wrs_level_db > 125)) {
+    sp.needs_review = true;
+    sp.review_reasons.push(`WRS 제시강도 범위 이상 (${sp.wrs_level_db} dB)`);
+  }
+}
+
+export async function extractSpeechHearingClinicA(
+  img: RgbaImage,
+  rightGrid: GridCalibration,
+  ocr: OcrEngine,
+  debugRegions: DebugRegion[],
+): Promise<{ right: SpeechResult; left: SpeechResult }> {
+  const { width: w, height: h } = img;
+  const yStart = Math.max(rightGrid.plot_rect[1] + rightGrid.plot_rect[3], Math.floor(h * 0.78));
+  const yEnd = Math.min(h, Math.floor(h * 0.96));
+
+  const res: Record<'right' | 'left', SpeechResult> = {
+    right: createEmptySpeech(),
+    left: createEmptySpeech(),
+  };
+
+  const halves: Array<['right' | 'left', number, number]> = [
+    ['right', Math.floor(w * 0.02), Math.floor(w * 0.505)],
+    ['left', Math.floor(w * 0.495), Math.floor(w * 0.98)],
+  ];
+
+  for (const [ear, hx1, hx2] of halves) {
+    const sp = res[ear];
+    const roi = cropRgba(img, hx1, yStart, hx2 - hx1, yEnd - yStart);
+    if (roi.width <= 0 || roi.height <= 0) {
+      sp.needs_review = true;
+      sp.review_reasons.push('어음검사 표 영역을 찾지 못했습니다');
+      continue;
+    }
+
+    const gray = toGrayLuma(roi);
+    const bgMed = medianU8(gray);
+    const thr = Math.min(215, bgMed - 20);
+    const lineMask = new Uint8Array(roi.width * roi.height);
+    for (let i = 0; i < gray.length; i++) if (gray[i] < thr) lineMask[i] = 1;
+
+    const hProj = rowMeanMask(lineMask, roi.width, roi.height);
+    let hLines = findPeaks1d(hProj, 0.5, Math.max(12, Math.floor(h * 0.012)));
+    if (hLines.length < 4) hLines = findPeaks1d(hProj, 0.32, Math.max(12, Math.floor(h * 0.012)));
+    if (hLines.length < 4) {
+      sp.needs_review = true;
+      sp.review_reasons.push('어음검사 표 행 구분선을 찾지 못했습니다');
+      continue;
+    }
+
+    const [topLine, hdrBot, row1Bot, row2Bot] = hLines.slice(-4);
+    const vProj = colMeanMask(lineMask, roi.width, topLine, row2Bot);
+    let vLines = findPeaks1d(vProj, 0.5, Math.max(12, Math.floor((hx2 - hx1) * 0.04)));
+    if (vLines.length < 7) vLines = findPeaks1d(vProj, 0.32, Math.max(12, Math.floor((hx2 - hx1) * 0.04)));
+    if (vLines.length < 7) {
+      sp.needs_review = true;
+      sp.review_reasons.push(`어음검사 표 열 구분선 부족 (${vLines.length})`);
+      continue;
+    }
+
+    const cols: Array<[number, number]> = [];
+    for (let i = 0; i < vLines.length - 1; i++) cols.push([hx1 + vLines[i], hx1 + vLines[i + 1]]);
+    const rowRanges: Array<[number, number]> = [
+      [yStart + hdrBot + 2, yStart + row1Bot - 2],
+      [yStart + row1Bot + 2, yStart + row2Bot - 2],
+    ];
+
+    for (let rIdx = 0; rIdx < rowRanges.length; rIdx++) {
+      const [ry1, ry2] = rowRanges[rIdx];
+      const [tx1, tx2] = cols[1];
+      const typeCrop = cropRgba(img, tx1 + 3, ry1, tx2 - tx1 - 6, ry2 - ry1);
+      const { text: typeTxt } = await ocr.recognizeText(typeCrop, { psm: 7, targetHeight: 90, binarize: true });
+      const tUp = typeTxt.toUpperCase();
+      const rowKind =
+        tUp.includes('SRT') || (rIdx === 0 && !tUp.includes('WRS')) ? 'SRT' : 'WRS';
+
+      const readCol = async (colIdx: number, allowDec = false) => {
+        if (colIdx >= cols.length) return { value: null as number | null, confidence: 1 };
+        const [cx1, cx2] = cols[colIdx];
+        const pad = Math.max(2, Math.floor((cx2 - cx1) * 0.06));
+        const crop = cropRgba(img, cx1 + pad, ry1, cx2 - cx1 - 2 * pad, ry2 - ry1);
+        const r = await ocr.recognizeNumberCell(crop, allowDec, false);
+        if (r.value !== null) {
+          debugRegions.push({
+            label: `${ear[0].toUpperCase()}_${rowKind}_c${colIdx}`,
+            bbox: [cx1 + pad, ry1, cx2 - cx1 - 2 * pad, ry2 - ry1],
+            value: r.raw,
+            color: '#ea580c',
+          });
+        }
+        return r;
+      };
+
+      const pct = await readCol(3, true);
+      const db = await readCol(4, false);
+      const em = await readCol(5, false);
+
+      if (rowKind === 'SRT') {
+        sp.srt_db = db.value !== null ? Math.round(db.value) : null;
+        sp.srt_masking_db = em.value !== null ? Math.round(em.value) : null;
+        if (db.value !== null && db.confidence < 0.65) {
+          sp.needs_review = true;
+          sp.review_reasons.push(`SRT OCR 신뢰도 낮음 (${db.confidence.toFixed(2)})`);
+        }
+      } else {
+        sp.wrs_percent = pct.value !== null ? Math.round(pct.value * 10) / 10 : null;
+        sp.wrs_level_db = db.value !== null ? Math.round(db.value) : null;
+        sp.wrs_masking_db = em.value !== null ? Math.round(em.value) : null;
+        if (pct.value !== null && pct.confidence < 0.65) {
+          sp.needs_review = true;
+          sp.review_reasons.push(`WRS% OCR 신뢰도 낮음 (${pct.confidence.toFixed(2)})`);
+        }
+      }
+    }
+
+    validateSpeechRanges(sp);
+  }
+
+  return res;
+}
+
+export async function extractSpeechOtosuite(
+  img: RgbaImage,
+  rightGrid: GridCalibration,
+  leftGrid: GridCalibration,
+  ocr: OcrEngine,
+  debugRegions: DebugRegion[],
+): Promise<{ right: SpeechResult; left: SpeechResult }> {
+  const { width: w, height: h } = img;
+  const pyBot = Math.max(
+    rightGrid.plot_rect[1] + rightGrid.plot_rect[3],
+    leftGrid.plot_rect[1] + leftGrid.plot_rect[3],
+  );
+  const ph = rightGrid.plot_rect[3];
+  const yStart = pyBot + Math.floor(ph * 0.13);
+  const yEnd = Math.min(h, Math.floor(h * 0.86));
+  const xStart = Math.max(0, Math.floor(w * 0.05));
+  const xEnd = Math.min(w, Math.floor(w * 0.94));
+
+  const spRight = createEmptySpeech();
+  const spLeft = createEmptySpeech();
+
+  const roi = cropRgba(img, xStart, yStart, xEnd - xStart, yEnd - yStart);
+  if (roi.width <= 0 || roi.height <= 0) return { right: spRight, left: spLeft };
+
+  // Slate-blue header bar of OTOsuite speech table
+  const hdrMask = new Uint8Array(roi.width * roi.height);
+  const d = roi.data;
+  for (let i = 0; i < roi.width * roi.height; i++) {
+    const o = i * 4;
+    const r = d[o];
+    const b = d[o + 2];
+    if (b - r > 12 && b > 165 && r < 195) hdrMask[i] = 1;
+  }
+  const hdrProj = rowMeanMask(hdrMask, roi.width, roi.height);
+  const hdrRows: number[] = [];
+  for (let y = 0; y < hdrProj.length; y++) if (hdrProj[y] > 0.45) hdrRows.push(y);
+  if (hdrRows.length < 5) {
+    spRight.needs_review = true;
+    spLeft.needs_review = true;
+    spRight.review_reasons.push('OTOsuite 어음표 헤더를 찾지 못했습니다');
+    return { right: spRight, left: spLeft };
+  }
+
+  const hdrY1 = hdrRows[0];
+  const hdrY2 = hdrRows[hdrRows.length - 1];
+  const hdrH = Math.max(12, hdrY2 - hdrY1);
+
+  const colProj = colMeanMask(hdrMask, roi.width, hdrY1, hdrY2 + 1);
+  const colsOn: number[] = [];
+  for (let x = 0; x < colProj.length; x++) if (colProj[x] > 0.4) colsOn.push(x);
+  if (colsOn.length < 50) return { right: spRight, left: spLeft };
+
+  const tx1 = xStart + colsOn[0];
+  const tx2 = xStart + colsOn[colsOn.length - 1];
+  const tw = tx2 - tx1;
+
+  const subY1 = yStart + hdrY2;
+  const subY2 = Math.min(h, subY1 + Math.floor(hdrH * 12));
+  const tableCrop = cropRgba(img, tx1, subY1, tw, subY2 - subY1);
+  const tGray = toGrayLuma(tableCrop);
+  const hLineMask = new Uint8Array(tableCrop.width * tableCrop.height);
+  for (let i = 0; i < tGray.length; i++) if (tGray[i] < 175) hLineMask[i] = 1;
+
+  const hProj = rowMeanMask(hLineMask, tableCrop.width, tableCrop.height);
+  const rowLines = findPeaks1d(hProj, 0.55, Math.max(10, Math.floor(hdrH * 0.6)));
+  const boundaries = [0, ...rowLines.filter((rl) => rl > hdrH * 0.5)];
+  const rowsY: Array<[number, number]> = [];
+  for (let i = 0; i < boundaries.length - 1; i++) {
+    const rhI = boundaries[i + 1] - boundaries[i];
+    if (rhI >= hdrH * 0.55 && rhI <= hdrH * 1.8) {
+      rowsY.push([subY1 + boundaries[i] + 2, subY1 + boundaries[i + 1] - 2]);
+    }
+  }
+  if (!rowsY.length) {
+    spRight.needs_review = true;
+    spLeft.needs_review = true;
+    spRight.review_reasons.push('OTOsuite 어음표 행을 찾지 못했습니다');
+    return { right: spRight, left: spLeft };
+  }
+
+  const dataYEnd = Math.max(1, rowsY[rowsY.length - 1][1] - subY1);
+  const vProj = colMeanMask(hLineMask, tableCrop.width, 0, dataYEnd);
+  let vLines = findPeaks1d(vProj, 0.55, Math.max(12, Math.floor(tw * 0.025)));
+  if (!vLines.length || vLines[0] > 15) vLines = [0, ...vLines];
+  if (vLines[vLines.length - 1] < tw - 15) vLines.push(tw - 1);
+  if (vLines.length < 6) {
+    spRight.needs_review = true;
+    spLeft.needs_review = true;
+    spRight.review_reasons.push('OTOsuite 어음표 열을 찾지 못했습니다');
+    return { right: spRight, left: spLeft };
+  }
+
+  const cols: Array<[number, number]> = [];
+  for (let i = 0; i < vLines.length - 1; i++) cols.push([tx1 + vLines[i], tx1 + vLines[i + 1]]);
+
+  for (const [ry1, ry2] of rowsY) {
+    const earCrop = cropRgba(img, cols[1][0] + 2, ry1, cols[1][1] - cols[1][0] - 4, ry2 - ry1);
+    const testCrop = cropRgba(img, cols[2][0] + 2, ry1, cols[2][1] - cols[2][0] - 4, ry2 - ry1);
+
+    const { text: earTxt } = await ocr.recognizeText(earCrop, {
+      psm: 10,
+      whitelist: 'LRlr',
+      targetHeight: 90,
+      binarize: true,
+    });
+    const earCh = earTxt.trim().toUpperCase();
+
+    // Cross-check red/blue ink in ear column
+    let redCnt = 0;
+    let blueCnt = 0;
+    const ed = earCrop.data;
+    for (let i = 0; i < earCrop.width * earCrop.height; i++) {
+      const o = i * 4;
+      if (ed[o] - Math.max(ed[o + 1], ed[o + 2]) > 35) redCnt++;
+      if (ed[o + 2] - Math.max(ed[o + 1], ed[o]) > 35) blueCnt++;
+    }
+
+    let targetSp: SpeechResult;
+    let earTag: string;
+    if (earCh.includes('R') || (redCnt > blueCnt * 2 && redCnt > 10)) {
+      targetSp = spRight;
+      earTag = 'R';
+    } else if (earCh.includes('L') || (blueCnt > redCnt * 2 && blueCnt > 10)) {
+      targetSp = spLeft;
+      earTag = 'L';
+    } else {
+      continue;
+    }
+
+    const { text: testTxt } = await ocr.recognizeText(testCrop, {
+      psm: 7,
+      targetHeight: 90,
+      binarize: true,
+    });
+    const tUp = testTxt.toUpperCase();
+
+    const dbCrop = cropRgba(img, cols[3][0] + 3, ry1, cols[3][1] - cols[3][0] - 6, ry2 - ry1);
+    const scCrop = cropRgba(img, cols[4][0] + 3, ry1, cols[4][1] - cols[4][0] - 6, ry2 - ry1);
+    const dbRes = await ocr.recognizeNumberCell(dbCrop, false, false);
+    const scRes = await ocr.recognizeNumberCell(scCrop, true, false);
+
+    if (tUp.includes('SRT')) {
+      targetSp.srt_db = dbRes.value !== null ? Math.round(dbRes.value) : null;
+      if (dbRes.value !== null) {
+        debugRegions.push({
+          label: `${earTag}_SRT_dB`,
+          bbox: [cols[3][0] + 3, ry1, cols[3][1] - cols[3][0] - 6, ry2 - ry1],
+          value: dbRes.raw,
+          color: '#ea580c',
+        });
+      }
+    } else if (tUp.includes('WRS') || tUp.includes('SDS') || scRes.value !== null) {
+      targetSp.wrs_level_db = dbRes.value !== null ? Math.round(dbRes.value) : null;
+      targetSp.wrs_percent = scRes.value !== null ? Math.round(scRes.value * 10) / 10 : null;
+      if (dbRes.value !== null) {
+        debugRegions.push({
+          label: `${earTag}_WRS_dB`,
+          bbox: [cols[3][0] + 3, ry1, cols[3][1] - cols[3][0] - 6, ry2 - ry1],
+          value: dbRes.raw,
+          color: '#ea580c',
+        });
+      }
+      if (scRes.value !== null) {
+        debugRegions.push({
+          label: `${earTag}_WRS_%`,
+          bbox: [cols[4][0] + 3, ry1, cols[4][1] - cols[4][0] - 6, ry2 - ry1],
+          value: scRes.raw,
+          color: '#ea580c',
+        });
+      }
+    }
+  }
+
+  validateSpeechRanges(spRight);
+  validateSpeechRanges(spLeft);
+  return { right: spRight, left: spLeft };
+}

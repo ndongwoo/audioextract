@@ -1,0 +1,28 @@
+{
+  "name": "audioextract-web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "이비인후과 청력검사 결과 자동 추출 standalone 웹앱 (100% 브라우저 오프라인 실행)",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/copy_tesseract_assets.mjs && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "tesseract.js": "^5.1.1"
+  },
+  "devDependencies": {
+    "@tesseract.js-data/eng": "^1.0.0",
+    "@types/node": "^22.15.30",
+    "sharp": "^0.33.5",
+    "typescript": "^5.8.3",
+    "vite": "^6.4.6",
+    "vitest": "^3.2.7"
+  }
+}
