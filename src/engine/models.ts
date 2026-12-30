@@ -92,6 +92,8 @@ export interface AudiogramResult {
   debug_regions: DebugRegion[];
 }
 
+export const AMBIGUOUS_DATE_REASON = '상단에 날짜가 여러 개 있어 검사일이 불확실합니다';
+
 export function createEmptySpeech(): SpeechResult {
   return {
     srt_db: null,
@@ -205,10 +207,63 @@ function missingPtaFreqs(points: Record<number, ThresholdPoint>): number[] {
   return WEIGHTS_3FREQ.map(([f]) => f).filter((f) => (points[f]?.threshold_db ?? null) === null);
 }
 
+/** Accepted range of each manually entered value: [min, max, decimals]. */
+export const INPUT_RANGES = {
+  threshold: [-10, 120, 0],
+  masking: [0, 120, 0],
+  srt: [-10, 120, 0],
+  wrsPercent: [0, 100, 1],
+  wrsLevel: [-10, 125, 0],
+} as const;
+
+export type InputKind = keyof typeof INPUT_RANGES;
+
+/** Parse a typed value: null when blank, undefined when it is not a number within range. */
+export function parseInputValue(text: string, kind: InputKind): number | null | undefined {
+  const s = text.trim();
+  if (!s) return null;
+  if (!/^[+-]?\d+(\.\d+)?$/.test(s)) return undefined;
+  const [min, max, decimals] = INPUT_RANGES[kind];
+  const n = Number(s);
+  if (n < min || n > max) return undefined;
+  const scale = 10 ** decimals;
+  return Math.round(n * scale) / scale;
+}
+
+export const SPEECH_LABELS = {
+  srt_db: 'SRT',
+  srt_masking_db: 'SRT 차폐',
+  wrs_percent: 'WRS%',
+  wrs_level_db: 'WRS 제시강도',
+  wrs_masking_db: 'WRS 차폐',
+} as const;
+
+export type SpeechField = keyof typeof SPEECH_LABELS;
+
+/** Drop the warnings settled by editing one speech value; warnings on other values stay. */
+export function resolveSpeechReview(sp: SpeechResult, field: SpeechField): void {
+  const longestFirst = Object.values(SPEECH_LABELS).sort((a, b) => b.length - a.length);
+  sp.review_reasons = sp.review_reasons.filter((r) => {
+    const label = longestFirst.find((l) => r.startsWith(`${l} `));
+    return label !== undefined && label !== SPEECH_LABELS[field];
+  });
+  sp.needs_review = sp.review_reasons.length > 0;
+}
+
 export function collectReviewItems(res: AudiogramResult): ReviewItem[] {
   const items: ReviewItem[] = [];
   for (const reason of res.review_reasons) {
     items.push({ level: 'WARNING', location: '전반/메타', message: reason });
+  }
+  if (!res.test_date) {
+    items.push({ level: 'WARNING', location: '전반/메타', message: '검사일을 인식하지 못했습니다' });
+  }
+  if (!res.reliability) {
+    items.push({
+      level: 'WARNING',
+      location: '전반/메타',
+      message: '검사 신뢰도(Reliability)를 인식하지 못했습니다',
+    });
   }
   for (const earRes of [res.right, res.left]) {
     const side = earRes.ear === 'right' ? 'Right' : 'Left';

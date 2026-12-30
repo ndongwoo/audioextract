@@ -1,20 +1,29 @@
 /** Guards against wrong values reaching the EMR text without a visible warning. */
 
-import { describe, expect, it } from 'vitest';
+import { createWorker } from 'tesseract.js';
+import { describe, expect, it, vi } from 'vitest';
 
 import { buildCsvString, formatEmrText } from '../src/engine/formatters.ts';
 import type { RgbaImage } from '../src/engine/image.ts';
 import {
   type AudiogramResult,
+  createEmptySpeech,
+  parseInputValue,
+  resolveSpeechReview,
   collectReviewItems,
   createEmptyEar,
   type FormType,
   type ThresholdPoint,
 } from '../src/engine/models.ts';
-import type { NumberCell, OcrEngine } from '../src/engine/ocr.ts';
+import { type NumberCell, OcrEngine } from '../src/engine/ocr.ts';
 import { extractAudiogram } from '../src/engine/pipeline.ts';
 import { findTestDate } from '../src/engine/tables.ts';
 import { buildSyntheticReport, drawLineRgba } from './synthetic_report.ts';
+
+vi.mock('tesseract.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('tesseract.js')>()),
+  createWorker: vi.fn(),
+}));
 
 const HEADER = 'Hearing-Clinic Pure Tone Audiometry Session Date 2026-12-30 Reliability Good';
 const EMPTY_CELL: NumberCell = { value: null, confidence: 1, raw: '', unread: false };
@@ -129,5 +138,59 @@ describe('Test date selection', () => {
     ['no date', null, false],
   ])('%s', (text, date, ambiguous) => {
     expect(findTestDate(text)).toEqual({ date, ambiguous });
+  });
+});
+
+describe('Manual edits', () => {
+  it.each([
+    ['', 'threshold', null],
+    [' -10 ', 'threshold', -10],
+    ['120', 'threshold', 120],
+    ['400', 'threshold', undefined],
+    ['4O', 'threshold', undefined],
+    ['1e2', 'threshold', undefined],
+    ['-5', 'masking', undefined],
+    ['92.5', 'wrsPercent', 92.5],
+    ['101', 'wrsPercent', undefined],
+  ] as const)('parses %j as %s -> %s', (text, kind, expected) => {
+    expect(parseInputValue(text, kind)).toBe(expected);
+  });
+
+  it('settles only the warnings of the edited speech value', () => {
+    const sp = createEmptySpeech();
+    sp.needs_review = true;
+    sp.review_reasons = ['SRT 판독 실패', 'SRT 차폐 판독 실패', 'WRS% 판독 실패'];
+    resolveSpeechReview(sp, 'srt_db');
+    expect(sp.review_reasons).toEqual(['SRT 차폐 판독 실패', 'WRS% 판독 실패']);
+    resolveSpeechReview(sp, 'srt_masking_db');
+    resolveSpeechReview(sp, 'wrs_percent');
+    expect(sp.needs_review).toBe(false);
+  });
+
+  it('clears metadata warnings once the values are entered', async () => {
+    const res = await extract(reportWithSpeechTable(), fakeOcr(''), 'Hearing-Clinic A');
+    expect(collectReviewItems(res).map((i) => i.message)).toEqual([
+      '검사일을 인식하지 못했습니다',
+      '검사 신뢰도(Reliability)를 인식하지 못했습니다',
+    ]);
+    res.test_date = '2026-12-30';
+    res.reliability = 'Good';
+    expect(collectReviewItems(res)).toEqual([]);
+  });
+});
+
+describe('OCR start-up', () => {
+  it('tries again after a failed initialization', async () => {
+    const worker = {
+      setParameters: async () => {},
+      recognize: async () => ({ data: { text: 'ok', confidence: 90 } }),
+    };
+    vi.mocked(createWorker)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(worker as never);
+    const ocr = new OcrEngine();
+    const crop: RgbaImage = { width: 4, height: 4, data: new Uint8ClampedArray(64).fill(255) };
+    await expect(ocr.recognizeText(crop)).rejects.toThrow('offline');
+    expect((await ocr.recognizeText(crop)).text).toBe('ok');
   });
 });

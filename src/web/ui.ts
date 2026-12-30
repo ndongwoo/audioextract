@@ -8,6 +8,12 @@ import {
   type EarResult,
   type EarSide,
   formatPta,
+  INPUT_RANGES,
+  type InputKind,
+  parseInputValue,
+  resolveSpeechReview,
+  SPEECH_LABELS,
+  type SpeechField,
   SUPPORTED_FREQUENCIES,
   type ThresholdPoint,
 } from '../engine/models.ts';
@@ -85,11 +91,18 @@ export function renderSummary(root: HTMLElement, res: AudiogramResult): void {
   root.append(cards);
 }
 
+/** Report a rejected value; the cell itself returns to the stored one. */
+function invalidMessage(text: string, kind: InputKind): string {
+  const [min, max] = INPUT_RANGES[kind];
+  return `"${text.trim()}"은(는) 반영하지 않았습니다. ${min}~${max} 범위의 숫자를 입력하세요`;
+}
+
 export function renderPtaTable(
   root: HTMLElement,
   earRes: EarResult,
   ear: EarSide,
   onMutated: () => void,
+  onInvalid: (message: string) => void,
 ): void {
   root.replaceChildren();
   const table = el('table', 'data-tbl');
@@ -136,6 +149,7 @@ export function renderPtaTable(
     tr.append(el('td', '', String(freq)));
 
     const makeNumInput = (
+      kind: InputKind,
       get: () => number | undefined | null,
       onChange: (num: number | null) => void,
     ): HTMLTableCellElement => {
@@ -147,12 +161,12 @@ export function renderPtaTable(
         inp.value = String(get() ?? '');
       });
       inp.addEventListener('change', () => {
-        const s = inp.value.trim();
-        const n = Number(s);
-        if (!s) onChange(null);
-        else if (Number.isFinite(n)) onChange(Math.round(n));
+        const text = inp.value;
+        const n = parseInputValue(text, kind);
+        if (n !== undefined) onChange(n);
         syncRow();
-        onMutated();
+        if (n === undefined) onInvalid(invalidMessage(text, kind));
+        else onMutated();
       });
       td.append(inp);
       return td;
@@ -218,6 +232,7 @@ export function renderPtaTable(
       const maskTable = cond === 'AC' ? earRes.masking_table_ac : earRes.masking_table_bc;
       tr.append(
         makeNumInput(
+          'threshold',
           () => map[freq]?.threshold_db,
           (n) => {
             if (n === null) delete map[freq];
@@ -227,6 +242,7 @@ export function renderPtaTable(
         makeCheck(cond, 'masked'),
         makeCheck(cond, 'no_response'),
         makeNumInput(
+          'masking',
           () => map[freq]?.masking_level_db ?? maskTable[freq],
           (n) => {
             if (n === null) delete maskTable[freq];
@@ -258,6 +274,7 @@ export function renderSpeechTable(
   root: HTMLElement,
   res: AudiogramResult,
   onMutated: () => void,
+  onInvalid: (message: string) => void,
 ): void {
   root.replaceChildren();
   const table = el('table', 'data-tbl');
@@ -282,37 +299,42 @@ export function renderSpeechTable(
     ['Left (좌측)', res.left],
   ] as const) {
     const sp = earRes.speech;
-    const tr = el('tr', sp.needs_review ? 'row-review' : '');
-    if (sp.review_reasons.length) tr.title = sp.review_reasons.join('\n');
+    const tr = el('tr');
+    const syncRow = () => {
+      tr.className = sp.needs_review ? 'row-review' : '';
+      tr.title = sp.review_reasons.join('\n');
+    };
+    syncRow();
     tr.append(el('td', '', label));
 
-    const addCell = (val: number | null, allowFloat: boolean, setter: (v: number | null) => void) => {
+    for (const [field, kind] of [
+      ['srt_db', 'srt'],
+      ['srt_masking_db', 'masking'],
+      ['wrs_percent', 'wrsPercent'],
+      ['wrs_level_db', 'wrsLevel'],
+      ['wrs_masking_db', 'masking'],
+    ] as const satisfies ReadonlyArray<readonly [SpeechField, InputKind]>) {
       const td = el('td');
       const inp = el('input', 'cell-num wide');
       inp.type = 'text';
-      inp.inputMode = allowFloat ? 'decimal' : 'numeric';
-      inp.value = val !== null ? String(val) : '';
+      inp.inputMode = kind === 'wrsPercent' ? 'decimal' : 'numeric';
+      inp.setAttribute('aria-label', `${label} ${SPEECH_LABELS[field]}`);
+      inp.value = String(sp[field] ?? '');
       inp.addEventListener('change', () => {
-        const s = inp.value.trim();
-        if (!s) {
-          setter(null);
-        } else {
-          const n = Number(s);
-          if (Number.isFinite(n)) setter(allowFloat ? Math.round(n * 10) / 10 : Math.round(n));
+        const text = inp.value;
+        const n = parseInputValue(text, kind);
+        if (n !== undefined) {
+          sp[field] = n;
+          resolveSpeechReview(sp, field);
         }
-        sp.needs_review = false;
-        sp.review_reasons = [];
-        onMutated();
+        inp.value = String(sp[field] ?? '');
+        syncRow();
+        if (n === undefined) onInvalid(invalidMessage(text, kind));
+        else onMutated();
       });
       td.append(inp);
       tr.append(td);
-    };
-
-    addCell(sp.srt_db, false, (v) => (sp.srt_db = v));
-    addCell(sp.srt_masking_db, false, (v) => (sp.srt_masking_db = v));
-    addCell(sp.wrs_percent, true, (v) => (sp.wrs_percent = v));
-    addCell(sp.wrs_level_db, false, (v) => (sp.wrs_level_db = v));
-    addCell(sp.wrs_masking_db, false, (v) => (sp.wrs_masking_db = v));
+    }
     tbody.append(tr);
   }
 

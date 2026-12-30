@@ -172,7 +172,10 @@ export class OcrEngine {
         const w = await createWorker('eng', 1, opts);
         this.worker = w;
         return w;
-      })();
+      })().catch((err: unknown) => {
+        this.initPromise = null; // let the next call try again
+        throw err;
+      });
     }
     return this.initPromise;
   }

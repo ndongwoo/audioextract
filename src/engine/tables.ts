@@ -2,6 +2,7 @@
 
 import { cropRgba, medianU8, type RgbaImage, toGrayLuma } from './image.ts';
 import {
+  AMBIGUOUS_DATE_REASON,
   createEmptySpeech,
   type DebugRegion,
   type FormType,
@@ -94,7 +95,7 @@ export async function extractHeaderMetadata(
   const found = findTestDate(headerText);
   testDate = found.date;
   if (found.ambiguous) {
-    reasons.push(`상단에 날짜가 여러 개 있어 검사일(${testDate})이 불확실합니다`);
+    reasons.push(`${AMBIGUOUS_DATE_REASON} (${testDate})`);
   }
 
   let rx1: number;
@@ -141,8 +142,6 @@ export async function extractHeaderMetadata(
     }
   }
 
-  if (!testDate) reasons.push('검사일을 인식하지 못했습니다');
-  if (!reliability) reasons.push('검사 신뢰도(Reliability)를 인식하지 못했습니다');
   return { testDate, reliability, reasons };
 }
 

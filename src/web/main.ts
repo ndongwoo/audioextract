@@ -12,7 +12,12 @@ import {
   getEmrFormat,
   listEmrFormats,
 } from '../engine/formatters.ts';
-import { collectReviewItems, type AudiogramResult, type FormType } from '../engine/models.ts';
+import {
+  AMBIGUOUS_DATE_REASON,
+  collectReviewItems,
+  type AudiogramResult,
+  type FormType,
+} from '../engine/models.ts';
 import type { ProgressStage } from '../engine/pipeline.ts';
 import { renderAudiogramCanvas } from './overlay.ts';
 import type { FromWorker, ToWorker } from './protocol.ts';
@@ -38,6 +43,10 @@ const summaryRoot = $<HTMLDivElement>('summary');
 const emrFormatSelect = $<HTMLSelectElement>('emr-format');
 const emrFormatDesc = $<HTMLSpanElement>('emr-format-desc');
 const emrText = $<HTMLTextAreaElement>('emr-text');
+const emrDraftRow = $<HTMLDivElement>('emr-draft');
+const emrDraftStatus = $<HTMLSpanElement>('emr-draft-status');
+const emrResetBtn = $<HTMLButtonElement>('emr-reset');
+const editStatus = $<HTMLParagraphElement>('edit-status');
 const copyEmrBtn = $<HTMLButtonElement>('copy-emr');
 const copyStatus = $<HTMLSpanElement>('copy-status');
 const dlCsvBtn = $<HTMLButtonElement>('dl-csv');
@@ -73,6 +82,8 @@ interface ProcessedRecord {
   result: AudiogramResult;
   /** The user changed a value by hand. */
   edited: boolean;
+  /** Hand-edited EMR text per format id, with the generated text it was based on. */
+  emrDrafts: Record<string, { text: string; base: string }>;
 }
 
 interface QueuedFile {
@@ -86,6 +97,12 @@ let pendingFiles: QueuedFile[] = [];
 let records: ProcessedRecord[] = [];
 let activeIdx = -1;
 let running = false;
+/** Files still to extract; files that arrive during a run are added here. */
+let queue: QueuedFile[] = [];
+/** Files whose extraction has begun, to tell the user about selected files that were not run. */
+const startedFiles = new WeakSet<QueuedFile>();
+/** Bumped when results are cleared, so that a run in progress stops and discards its output. */
+let runId = 0;
 let currentZoom = 1.0;
 let pasteCounter = 0;
 let activeEmrFormatId: string = DEFAULT_EMR_FORMAT_ID;
@@ -113,9 +130,7 @@ emrFormatSelect.addEventListener('change', () => {
   activeEmrFormatId = emrFormatSelect.value || DEFAULT_EMR_FORMAT_ID;
   updateEmrFormatMeta();
   const rec = records[activeIdx];
-  if (rec) {
-    emrText.value = formatEmrText(rec.result, activeEmrFormatId);
-  }
+  if (rec) renderEmrText(rec);
 });
 
 initEmrFormatSelector();
@@ -129,6 +144,12 @@ function getWorker(): Worker {
     worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
   }
   return worker;
+}
+
+/** Drop the worker together with the image and OCR state it holds; the next job starts a new one. */
+function disposeWorker(): void {
+  worker?.terminate();
+  worker = null;
 }
 
 const STAGE_ORDER: ProgressStage[] = ['read', 'grid', 'symbols', 'ocr', 'done'];
@@ -200,12 +221,14 @@ function runWorkerJob(
       } else if (msg.type === 'error') {
         w.removeEventListener('message', onMessage);
         w.removeEventListener('error', onError);
+        disposeWorker();
         reject(new Error(msg.message));
       }
     };
     const onError = (ev: ErrorEvent) => {
       w.removeEventListener('message', onMessage);
       w.removeEventListener('error', onError);
+      disposeWorker();
       reject(new Error(ev.message || 'Worker 실행 오류'));
     };
     w.addEventListener('message', onMessage);
@@ -225,11 +248,18 @@ function runWorkerJob(
   });
 }
 
+function setBusy(busy: boolean): void {
+  running = busy;
+  startBtn.disabled = busy || pendingFiles.length === 0;
+  pasteBtn.disabled = busy;
+  metaForm.disabled = busy;
+}
+
 async function processQueue(files: QueuedFile[], append: boolean): Promise<void> {
   if (!files.length || running) return;
-  running = true;
-  startBtn.disabled = true;
-  pasteBtn.disabled = true;
+  const run = runId;
+  queue = [...files];
+  setBusy(true);
   inputStatus.textContent = '';
   inputStatus.className = 'status';
   progressCard.classList.remove('hidden');
@@ -239,58 +269,81 @@ async function processQueue(files: QueuedFile[], append: boolean): Promise<void>
     activeIdx = -1;
   }
 
-  const total = files.length;
   const errors: string[] = [];
+  let shown = false;
 
-  for (let i = 0; i < total; i++) {
-    const q = files[i];
-    setStage('read', i, total);
+  // `queue` can grow while this loop runs
+  for (let i = 0; i < queue.length; i++) {
+    const q = queue[i];
+    startedFiles.add(q);
+    setStage('read', i, queue.length);
     try {
       const decoded = await decodeBlobToCanvas(q.blob);
+      if (run !== runId) return;
       const res = await runWorkerJob(
         q.name,
         decoded.width,
         decoded.height,
         decoded.rgbaBuffer,
         i,
-        total,
+        queue.length,
       );
+      if (run !== runId) return;
       records.push({
         id: jobSeq,
         name: q.name,
         sourceCanvas: decoded.canvas,
         result: res,
         edited: false,
+        emrDrafts: {},
       });
-      activeIdx = records.length - 1;
-      renderActive();
+      if (shown) {
+        // Keep the patient on screen: the user may already be checking or editing it
+        renderBatchBar();
+      } else {
+        shown = true;
+        activeIdx = records.length - 1;
+        renderActive();
+      }
     } catch (err) {
+      if (run !== runId) return;
       errors.push(`${q.name}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  setStage('done', total - 1, total);
-  running = false;
-  startBtn.disabled = pendingFiles.length === 0;
-  pasteBtn.disabled = false;
+  setStage('done', queue.length - 1, queue.length);
+  const notStarted = pendingFiles.filter((f) => !startedFiles.has(f)).length;
+  queue = [];
+  setBusy(false);
 
+  const waiting = notStarted
+    ? ` · 새로 선택한 ${notStarted}건은 아직 추출하지 않았습니다('다시 추출'을 누르세요)`
+    : '';
   if (errors.length) {
-    inputStatus.textContent = `일부 오류 발생: ${errors.join(' / ')}`;
+    inputStatus.textContent = `일부 오류 발생: ${errors.join(' / ')}${waiting}`;
     inputStatus.className = 'status bad';
   } else {
-    inputStatus.textContent = `총 ${records.length}건 추출 완료`;
-    inputStatus.className = 'status ok';
+    inputStatus.textContent = `총 ${records.length}건 추출 완료${waiting}`;
+    inputStatus.className = waiting ? 'status bad' : 'status ok';
   }
 }
 
 function handleIncomingFiles(files: QueuedFile[]): void {
   if (!files.length) return;
-  pendingFiles = files;
+  const joinRun = running && autoRunChk.checked;
+  pendingFiles = joinRun ? [...pendingFiles, ...files] : files;
   fileNameEl.textContent =
-    files.length === 1
+    pendingFiles.length === 1
       ? `${files[0].name} (${(files[0].blob.size / 1024).toFixed(0)} KB)`
-      : `${files.length}개 이미지 선택됨 (${files.map((f) => f.name).slice(0, 3).join(', ')}${files.length > 3 ? '…' : ''})`;
-  startBtn.disabled = false;
+      : `${pendingFiles.length}개 이미지 선택됨 (${pendingFiles.map((f) => f.name).slice(0, 3).join(', ')}${pendingFiles.length > 3 ? '…' : ''})`;
+
+  if (joinRun) {
+    queue.push(...files);
+    inputStatus.textContent = `${files.length}건을 대기열에 추가했습니다`;
+    inputStatus.className = 'status';
+    return;
+  }
+  startBtn.disabled = running;
 
   if (autoRunChk.checked) {
     void processQueue(files, records.length > 0 && files.length === 1 && files[0].name.startsWith('Clipboard_'));
@@ -436,12 +489,48 @@ function refreshCanvas() {
   applyCanvasZoom();
 }
 
+/** Show the generated text, or the user's own version of it when there is one. */
+function renderEmrText(rec: ProcessedRecord): void {
+  const generated = formatEmrText(rec.result, activeEmrFormatId);
+  const draft = rec.emrDrafts[activeEmrFormatId];
+  const text = draft?.text ?? generated;
+  if (emrText.value !== text) emrText.value = text;
+  emrDraftRow.classList.toggle('hidden', !draft);
+  if (!draft) return;
+  const stale = draft.base !== generated;
+  emrDraftStatus.textContent = stale
+    ? '주의: 표의 값이 바뀌었지만 직접 수정한 문구에는 반영되지 않았습니다'
+    : '직접 수정한 문구입니다';
+  emrDraftStatus.className = stale ? 'status bad' : 'status';
+}
+
+emrText.addEventListener('input', () => {
+  const rec = records[activeIdx];
+  if (!rec) return;
+  const base = formatEmrText(rec.result, activeEmrFormatId);
+  if (emrText.value === base) delete rec.emrDrafts[activeEmrFormatId];
+  else {
+    rec.emrDrafts[activeEmrFormatId] = { text: emrText.value, base };
+    rec.edited = true;
+  }
+  renderEmrText(rec);
+});
+
+emrResetBtn.addEventListener('click', () => {
+  const rec = records[activeIdx];
+  if (!rec) return;
+  delete rec.emrDrafts[activeEmrFormatId];
+  renderEmrText(rec);
+});
+
 function refreshDerivedViews() {
   const rec = records[activeIdx];
   if (!rec) return;
+  editStatus.textContent = '';
+  rec.result.needs_review = collectReviewItems(rec.result).length > 0;
   renderSummary(summaryRoot, rec.result);
   renderFindings(findingsRoot, rec.result);
-  emrText.value = formatEmrText(rec.result, activeEmrFormatId);
+  renderEmrText(rec);
   renderBatchBar();
   refreshCanvas();
 }
@@ -460,12 +549,16 @@ function renderActive() {
     rec.edited = true;
     refreshDerivedViews();
   };
-  renderPtaTable(tabRight, res.right, 'right', onMutated);
-  renderPtaTable(tabLeft, res.left, 'left', onMutated);
-  renderSpeechTable(tabSpeech, res, onMutated);
+  const onInvalid = (message: string) => {
+    editStatus.textContent = message;
+  };
+  editStatus.textContent = '';
+  renderPtaTable(tabRight, res.right, 'right', onMutated, onInvalid);
+  renderPtaTable(tabLeft, res.left, 'left', onMutated, onInvalid);
+  renderSpeechTable(tabSpeech, res, onMutated, onInvalid);
   renderSummary(summaryRoot, res);
   renderFindings(findingsRoot, res);
-  emrText.value = formatEmrText(res, activeEmrFormatId);
+  renderEmrText(rec);
   renderBatchBar();
 
   renderAudiogramCanvas(previewCanvas, rec.sourceCanvas, res, toggleOverlay.checked);
@@ -482,10 +575,9 @@ async function reextractWithForm(rec: ProcessedRecord, form: FormType): Promise<
     metaForm.value = rec.result.form_type;
     return;
   }
-  running = true;
-  startBtn.disabled = true;
-  pasteBtn.disabled = true;
-  metaForm.disabled = true;
+  const run = runId;
+  queue = [];
+  setBusy(true);
   inputStatus.textContent = '선택한 양식으로 다시 추출하는 중입니다';
   inputStatus.className = 'status';
   progressCard.classList.remove('hidden');
@@ -494,7 +586,7 @@ async function reextractWithForm(rec: ProcessedRecord, form: FormType): Promise<
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Canvas 2D 컨텍스트를 생성할 수 없습니다.');
     const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    rec.result = await runWorkerJob(
+    const res = await runWorkerJob(
       rec.name,
       canvas.width,
       canvas.height,
@@ -503,19 +595,21 @@ async function reextractWithForm(rec: ProcessedRecord, form: FormType): Promise<
       1,
       form,
     );
+    if (run !== runId) return;
+    rec.result = res;
     rec.edited = false;
+    rec.emrDrafts = {};
     inputStatus.textContent = `${form} 양식으로 다시 추출했습니다`;
     inputStatus.className = 'status ok';
   } catch (err) {
+    if (run !== runId) return;
     inputStatus.textContent = `다시 추출 실패: ${err instanceof Error ? err.message : String(err)}`;
     inputStatus.className = 'status bad';
-  } finally {
-    running = false;
-    startBtn.disabled = pendingFiles.length === 0;
-    pasteBtn.disabled = false;
-    metaForm.disabled = false;
   }
+  setBusy(false);
   renderActive();
+  // Files that arrived meanwhile
+  if (queue.length) void processQueue(queue, true);
 }
 
 // Metadata edits
@@ -528,6 +622,9 @@ metaDate.addEventListener('input', () => {
   if (!rec) return;
   rec.edited = true;
   rec.result.test_date = metaDate.value.trim() || null;
+  rec.result.review_reasons = rec.result.review_reasons.filter(
+    (r) => !r.startsWith(AMBIGUOUS_DATE_REASON),
+  );
   refreshDerivedViews();
 });
 metaRel.addEventListener('input', () => {
@@ -605,12 +702,28 @@ dlJsonBtn.addEventListener('click', () => {
 printBtn.addEventListener('click', () => window.print());
 
 clearBtn.addEventListener('click', () => {
+  runId++;
+  disposeWorker();
   records = [];
   pendingFiles = [];
+  queue = [];
   activeIdx = -1;
+  setBusy(false);
+
+  // Hiding the card is not enough: remove patient data from the page itself
   resultCard.classList.add('hidden');
   progressCard.classList.add('hidden');
+  for (const root of [summaryRoot, findingsRoot, batchBar, tabRight, tabLeft, tabSpeech]) {
+    root.replaceChildren();
+  }
+  previewCanvas.width = 0;
+  previewCanvas.height = 0;
+  emrText.value = '';
+  emrDraftRow.classList.add('hidden');
+  metaDate.value = '';
+  metaRel.value = '';
+  editStatus.textContent = '';
+  copyStatus.textContent = '';
   fileNameEl.textContent = 'PNG · JPG · WebP · BMP 지원 · 여러 이미지를 한 번에 끌어 놓으면 일괄 처리됩니다';
   inputStatus.textContent = '';
-  startBtn.disabled = true;
 });

@@ -92,6 +92,10 @@
             <span class="small" id="emr-format-desc">아래 표나 기본 정보를 수정하면 실시간으로 반영됩니다</span>
           </div>
           <textarea id="emr-text" class="emr-box compact" rows="2" spellcheck="false"></textarea>
+          <div id="emr-draft" class="row hidden">
+            <span id="emr-draft-status" class="status" role="status"></span>
+            <button type="button" class="btn ghost" id="emr-reset">자동 문구로 되돌리기</button>
+          </div>
         </div>
 
         <div class="workspace">
@@ -130,6 +134,8 @@
                 <input type="text" id="meta-rel" placeholder="Good / Fair / Poor" />
               </label>
             </div>
+
+            <p id="edit-status" class="status bad" role="alert"></p>
 
             <div class="ear-tabs" role="tablist">
               <button type="button" class="tab-btn active" data-ear="right">우측 순음 (Right)</button>
