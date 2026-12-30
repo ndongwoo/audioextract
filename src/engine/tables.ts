@@ -140,6 +140,27 @@ export async function extractHeaderMetadata(
       break;
     }
   }
+  if (!reliability && formType === 'OTOsuite') {
+    // Low-res OTOsuite captures can lose faint text inside the bordered box; retry inner white area unbinarized.
+    const innerRel = cropRgba(
+      img,
+      Math.floor(w * 0.09),
+      Math.floor(h * 0.17),
+      Math.floor(w * 0.14),
+      Math.floor(h * 0.05),
+    );
+    const { text: innerTxt } = await ocr.recognizeText(innerRel, {
+      psm: 7,
+      targetHeight: 80,
+      binarize: false,
+    });
+    for (const word of RELIABILITY_WORDS) {
+      if (innerTxt.toLowerCase().includes(word.toLowerCase())) {
+        reliability = word;
+        break;
+      }
+    }
+  }
   if (!reliability) {
     for (const word of RELIABILITY_WORDS) {
       if (headerText.toLowerCase().includes(word.toLowerCase())) {
@@ -147,6 +168,30 @@ export async function extractHeaderMetadata(
         break;
       }
     }
+  }
+
+  // Fallback for low-res OTOsuite: read white date text on the dark-navy RIGHT/LEFT plot banner
+  if (!testDate && formType === 'OTOsuite') {
+    const banner = cropRgba(
+      img,
+      Math.floor(w * 0.08),
+      Math.floor(h * 0.245),
+      Math.floor(w * 0.42),
+      Math.floor(h * 0.035),
+    );
+    const invData = new Uint8ClampedArray(banner.data.length);
+    for (let i = 0; i < banner.data.length; i += 4) {
+      invData[i] = 255 - banner.data[i];
+      invData[i + 1] = 255 - banner.data[i + 1];
+      invData[i + 2] = 255 - banner.data[i + 2];
+      invData[i + 3] = 255;
+    }
+    const { text: banTxt } = await ocr.recognizeText(
+      { width: banner.width, height: banner.height, data: invData },
+      { psm: 7, targetHeight: 70, binarize: false },
+    );
+    const banFound = findTestDate(banTxt);
+    if (banFound.date) testDate = banFound.date;
   }
 
   return { testDate, reliability, reasons };
@@ -556,38 +601,55 @@ export async function extractSpeechOtosuite(
   const subY2 = Math.min(h, subY1 + Math.floor(hdrH * 12));
   const tableCrop = cropRgba(img, tx1, subY1, tw, subY2 - subY1);
   const tGray = toGrayLuma(tableCrop);
-  const tBgMed = medianU8(tGray);
 
   let rowsY: Array<[number, number]> = [];
   let vLines: number[] = [];
 
-  for (const [lineThr, morphFilter] of [
-    [175, false],
-    [Math.min(238, tBgMed - 15), true],
-    [Math.min(244, tBgMed - 10), true],
+  // OTOsuite alternates white and light-gray (~211) zebra rows; keep horizontal line thresholds
+  // below ~206 to isolate row dividers without filling zebra rows, while vertical dividers can
+  // use a softer threshold (up to 232) because morphOpenVertical across >=65% of table height
+  // strips single-row zebra fills and text completely.
+  for (const [hThr, vThr, morphFilter] of [
+    [175, 175, false],
+    [202, 238, true],
+    [206, 242, true],
   ] as const) {
     const hLineMask = new Uint8Array(tableCrop.width * tableCrop.height);
-    for (let i = 0; i < tGray.length; i++) if (tGray[i] < lineThr) hLineMask[i] = 1;
+    for (let i = 0; i < tGray.length; i++) if (tGray[i] < hThr) hLineMask[i] = 1;
 
     const hSrc = morphFilter
       ? morphOpenHorizontal(hLineMask, tableCrop.width, tableCrop.height, Math.max(20, Math.floor(tw * 0.3)))
       : hLineMask;
     const hProj = rowMeanMask(hSrc, tableCrop.width, tableCrop.height);
-    const rowLines = findPeaks1d(hProj, morphFilter ? 0.4 : 0.55, Math.max(10, Math.floor(hdrH * 0.6)));
+    const rowLines = findPeaks1d(hProj, morphFilter ? 0.45 : 0.55, Math.max(10, Math.floor(hdrH * 0.6)));
     const boundaries = [0, ...rowLines.filter((rl) => rl > hdrH * 0.5)];
     const candRows: Array<[number, number]> = [];
     for (let i = 0; i < boundaries.length - 1; i++) {
       const rhI = boundaries[i + 1] - boundaries[i];
       if (rhI >= hdrH * 0.55 && rhI <= hdrH * 1.8) {
-        candRows.push([subY1 + boundaries[i] + 2, subY1 + boundaries[i + 1] - 2]);
+        const padY = Math.max(2, Math.round(rhI * 0.11));
+        candRows.push([subY1 + boundaries[i] + padY, subY1 + boundaries[i + 1] - padY]);
       }
     }
     if (!candRows.length) continue;
 
     const dataYEnd = Math.max(1, candRows[candRows.length - 1][1] - subY1);
+    const vLineMask =
+      vThr === hThr
+        ? hLineMask
+        : (() => {
+            const vm = new Uint8Array(tableCrop.width * tableCrop.height);
+            for (let i = 0; i < tGray.length; i++) if (tGray[i] < vThr) vm[i] = 1;
+            return vm;
+          })();
     const vSrc = morphFilter
-      ? morphOpenVertical(hLineMask, tableCrop.width, tableCrop.height, Math.max(12, Math.floor(dataYEnd * 0.5)))
-      : hLineMask;
+      ? morphOpenVertical(
+          vLineMask,
+          tableCrop.width,
+          tableCrop.height,
+          Math.max(12, Math.floor(dataYEnd * 0.65)),
+        )
+      : vLineMask;
     const vProj = colMeanMask(vSrc, tableCrop.width, 0, dataYEnd);
     let candV = findPeaks1d(vProj, morphFilter ? 0.4 : 0.55, Math.max(12, Math.floor(tw * 0.025)));
     if (!candV.length || candV[0] > 15) candV = [0, ...candV];
@@ -632,16 +694,16 @@ export async function extractSpeechOtosuite(
     const ed = earCrop.data;
     for (let i = 0; i < earCrop.width * earCrop.height; i++) {
       const o = i * 4;
-      if (ed[o] - Math.max(ed[o + 1], ed[o + 2]) > 35) redCnt++;
-      if (ed[o + 2] - Math.max(ed[o + 1], ed[o]) > 35) blueCnt++;
+      if (ed[o] - Math.max(ed[o + 1], ed[o + 2]) > 25) redCnt++;
+      if (ed[o + 2] - Math.max(ed[o + 1], ed[o]) > 25) blueCnt++;
     }
 
     let targetSp: SpeechResult;
     let earTag: string;
-    if (earCh.includes('R') || (redCnt > blueCnt * 2 && redCnt > 10)) {
+    if (earCh.includes('R') || (redCnt > blueCnt * 2 && redCnt > 8)) {
       targetSp = spRight;
       earTag = 'R';
-    } else if (earCh.includes('L') || (blueCnt > redCnt * 2 && blueCnt > 10)) {
+    } else if (earCh.includes('L') || (blueCnt > redCnt * 2 && blueCnt > 8)) {
       targetSp = spLeft;
       earTag = 'L';
     } else {
@@ -657,30 +719,64 @@ export async function extractSpeechOtosuite(
 
     const dbCrop = cropRgba(img, cols[3][0] + 3, ry1, cols[3][1] - cols[3][0] - 6, ry2 - ry1);
     const scCrop = cropRgba(img, cols[4][0] + 3, ry1, cols[4][1] - cols[4][0] - 6, ry2 - ry1);
-    const dbRes = await ocr.recognizeNumberCell(dbCrop, false, true);
+
+    // OTOsuite places contralateral masking in brackets inside the dB cell, e.g. "78 [56]"
+    let dbRes: NumberCell;
+    let emRes: NumberCell = { value: null, confidence: 1, raw: '', unread: false };
+    const { text: rawDbTxt, confidence: rawDbConf } = await ocr.recognizeText(dbCrop, {
+      psm: 7,
+      whitelist: '0123456789-[] ',
+      targetHeight: 70,
+      binarize: true,
+    });
+    const bracketMatch = rawDbTxt.match(/(-?\d{1,3})\s*(?:\[\s*(\d{1,3})\s*\]|\s+(\d{1,3}))/);
+    if (bracketMatch) {
+      dbRes = {
+        value: Number(bracketMatch[1]),
+        confidence: rawDbConf,
+        raw: bracketMatch[1],
+        unread: false,
+      };
+      const maskStr = bracketMatch[2] ?? bracketMatch[3];
+      emRes = {
+        value: Number(maskStr),
+        confidence: rawDbConf,
+        raw: maskStr,
+        unread: false,
+      };
+    } else {
+      dbRes = await ocr.recognizeNumberCell(dbCrop, false, true);
+    }
     const scRes = await ocr.recognizeNumberCell(scCrop, true, false);
 
-    if (tUp.includes('SRT')) {
+    const isWrsRow = tUp.includes('WRS') || tUp.includes('SDS') || scRes.value !== null || scRes.unread;
+    const isSrtRow = tUp.includes('SRT') || (!isWrsRow && (dbRes.value !== null || dbRes.unread));
+
+    if (isSrtRow && !isWrsRow) {
       checkSpeechCell(targetSp, 'SRT', dbRes);
+      checkSpeechCell(targetSp, 'SRT 차폐', emRes);
       targetSp.srt_db = dbRes.value !== null ? Math.round(dbRes.value) : null;
+      if (emRes.value !== null) targetSp.srt_masking_db = Math.round(emRes.value);
       if (dbRes.value !== null) {
         debugRegions.push({
           label: `${earTag}_SRT_dB`,
           bbox: [cols[3][0] + 3, ry1, cols[3][1] - cols[3][0] - 6, ry2 - ry1],
-          value: dbRes.raw,
+          value: emRes.value !== null ? `${dbRes.raw} [${emRes.raw}]` : dbRes.raw,
           color: '#ea580c',
         });
       }
-    } else if (tUp.includes('WRS') || tUp.includes('SDS') || scRes.value !== null) {
+    } else if (isWrsRow) {
       checkSpeechCell(targetSp, 'WRS%', scRes);
       checkSpeechCell(targetSp, 'WRS 제시강도', dbRes);
+      checkSpeechCell(targetSp, 'WRS 차폐', emRes);
       targetSp.wrs_level_db = dbRes.value !== null ? Math.round(dbRes.value) : null;
       targetSp.wrs_percent = scRes.value !== null ? Math.round(scRes.value * 10) / 10 : null;
+      if (emRes.value !== null) targetSp.wrs_masking_db = Math.round(emRes.value);
       if (dbRes.value !== null) {
         debugRegions.push({
           label: `${earTag}_WRS_dB`,
           bbox: [cols[3][0] + 3, ry1, cols[3][1] - cols[3][0] - 6, ry2 - ry1],
-          value: dbRes.raw,
+          value: emRes.value !== null ? `${dbRes.raw} [${emRes.raw}]` : dbRes.raw,
           color: '#ea580c',
         });
       }

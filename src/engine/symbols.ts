@@ -21,6 +21,7 @@ import {
 function extractEarColorMask(
   img: RgbaImage,
   grid: GridCalibration,
+  formType: FormType,
   upscaleFactor = 1,
 ): { mask: Uint8Array; distMap: Float32Array; rw: number; rh: number } {
   const [x0, y0, rw, rh] = grid.plot_rect;
@@ -29,9 +30,9 @@ function extractEarColorMask(
   const d = box.data;
   const isRight = grid.ear === 'right';
 
-  // When an image was upscaled from a low-res capture, antialiased halos around thin strokes
-  // widen proportionally; raise the dominance threshold relative to the plot's 95th-percentile ink
-  // so hollow symbols (O) keep their center clear and NR erasure does not leave halo artifacts.
+  // When an image is upscaled from a low-res capture, antialiased halos around strokes widen:
+  // use ~0.30*p95 for thick-stroke forms (Hearing-Clinic A) and a gentler ~0.18*p95 for
+  // thin-stroke OTOsuite so hollow O centers clear without erasing 1px strokes.
   let domThresh = 11;
   if (upscaleFactor > 1.25) {
     const hist = new Uint32Array(256);
@@ -59,7 +60,11 @@ function extractEarColorMask(
           break;
         }
       }
-      if (p95 >= 130) {
+      if (formType === 'OTOsuite') {
+        if (p95 >= 110) {
+          domThresh = Math.max(11, Math.round(p95 * 0.18));
+        }
+      } else if (p95 >= 130) {
         domThresh = Math.max(11, Math.round(p95 * 0.3));
       }
     }
@@ -146,7 +151,7 @@ function evalCircleO(
   cy: number,
   r: number,
 ): number {
-  const sigma = Math.max(1.0, r * 0.14);
+  const sigma = Math.max(1.15, r * 0.15);
   const tol = Math.max(1.4, r * 0.22);
   const ring: Array<[number, number]> = [];
   for (let i = 0; i < 32; i++) {
@@ -161,7 +166,7 @@ function evalCircleO(
     const [sc] = sampleDistScore(dm, w, h, ring.slice(k * 4, (k + 1) * 4), sigma, tol);
     if (sc < minSector) minSector = sc;
   }
-  if (minSector < 0.52) return 0;
+  if (minSector < 0.45) return 0;
 
   const ir = r * 0.45;
   const innerPts: Array<[number, number]> = [
@@ -417,7 +422,7 @@ function evalBcChevron(
   if (Math.min(rT, rB) < 0.78) return 0;
 
   // Reject if a straight vertical bracket spine ('[' or ']') sits at or just inside xTip!
-  for (const dxSp of [0, sign * 1.2]) {
+  for (const dxSp of [0, sign * 1.1, sign * 2.1]) {
     const [, spRec] = sampleDistScore(
       dm,
       w,
@@ -618,7 +623,7 @@ export function detectSymbolsForEar(
   formType: FormType,
   upscaleFactor = 1,
 ): { ac: Record<number, ThresholdPoint>; bc: Record<number, ThresholdPoint> } {
-  const { mask, distMap, rw, rh } = extractEarColorMask(img, grid, upscaleFactor);
+  const { mask, distMap, rw, rh } = extractEarColorMask(img, grid, formType, upscaleFactor);
   const [x0, y0] = grid.plot_rect;
   const db10 = grid.db10_px;
   const acScales =
@@ -634,6 +639,9 @@ export function detectSymbolsForEar(
   const bcGeom = new Map<number, { sym: string; xf: number; yf: number; hh: number; sw: number }>();
 
   const jit = Math.max(1.5, db10 * 0.05);
+  // Thin 1px OTOsuite symbols have sigma ~1.1px; a 3-point step of ~2.2px can straddle a +1px center shift.
+  const acJits =
+    formType === 'OTOsuite' ? [-jit, -jit * 0.5, 0, jit * 0.5, jit] : [-jit, 0, jit];
 
   // Stage 1: Air Conduction (AC)
   for (const freq of grid.frequencies) {
@@ -659,8 +667,8 @@ export function detectSymbolsForEar(
 
       for (const sr of acScales) {
         const r = db10 * sr;
-        for (const dx of [-jit, 0, jit]) {
-          for (const dy of [-jit, 0, jit]) {
+        for (const dx of acJits) {
+          for (const dy of acJits) {
             const cx = fx + dx;
             const cy = fy + dy;
             if (grid.ear === 'right') {
@@ -752,7 +760,7 @@ export function detectSymbolsForEar(
         : [0.17, 0.23, 0.3];
   const bcOffsetRatios =
     formType === 'OTOsuite'
-      ? [0.22, 0.3, 0.38, 0.46, 0.54]
+      ? [0.22, 0.3, 0.38, 0.46, 0.54, 0.6]
       : formType === 'Hearing-Clinic A'
         ? [0.2, 0.25, 0.32, 0.58, 0.65, 0.72, 0.78]
         : [0.2, 0.28, 0.38, 0.48, 0.6, 0.7, 0.76];
@@ -790,6 +798,8 @@ export function detectSymbolsForEar(
   const allBcCands: BcCand[] = [];
   const jitY = Math.max(1.5, db10 * 0.05);
   const jitX = Math.max(1.5, db10 * 0.04);
+  const bcJitXs = formType === 'OTOsuite' ? [-jitX, -jitX * 0.5, 0, jitX * 0.5, jitX] : [-jitX, 0, jitX];
+  const bcJitYs = formType === 'OTOsuite' ? [-jitY, -jitY * 0.5, 0, jitY * 0.5, jitY] : [-jitY, 0, jitY];
 
   for (const freq of bcFreqs) {
     const fx = grid.freq_x[freq] - x0;
@@ -820,8 +830,8 @@ export function detectSymbolsForEar(
         for (let si = 0; si < bcHalfHRatios.length; si++) {
           const hh = db10 * bcHalfHRatios[si];
           const sw = db10 * bcWRatios[si];
-          for (const dx of [-jitX, 0, jitX]) {
-            for (const dy of [-jitY, 0, jitY]) {
+          for (const dx of bcJitXs) {
+            for (const dy of bcJitYs) {
               const xf = xFeat + dx;
               const yf = fy + dy;
               if (!collidesWithAcPart(xf, yf, true)) {
@@ -841,7 +851,7 @@ export function detectSymbolsForEar(
               if (!collidesWithAcPart(xf, yf, false)) {
                 const scCh = evalBcChevron(distMap, rw, rh, xf, yf, hh, sw, grid.ear);
                 if (
-                  scCh - 0.03 > bestScore ||
+                  scCh - 0.05 > bestScore ||
                   (scCh > bestScore && (!bestInfo || !bestInfo.masked))
                 ) {
                   bestScore = scCh;

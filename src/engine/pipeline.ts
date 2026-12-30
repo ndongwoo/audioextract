@@ -188,6 +188,13 @@ export async function extractAudiogram(
     debug_regions: [],
   };
 
+  if (img.width > 0 && img.width < 600) {
+    result.needs_review = true;
+    result.review_reasons.push(
+      `저해상도 이미지 (${img.width}×${img.height}px): 작은 숫자(어음·차폐표)와 겹친 기호는 원본과 대조하세요 (EMR 뷰어를 크게 확대해 캡처하면 정확도가 높아집니다)`,
+    );
+  }
+
   onProgress?.('grid');
   // 1. Form detection + header OCR
   const formDet = await detectFormType(workImg, ocr);
