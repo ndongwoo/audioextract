@@ -124,6 +124,17 @@ describe('Extraction problems are flagged for review', () => {
     expect(res.right.speech.needs_review).toBe(true);
     expect(res.right.speech.review_reasons.join()).toContain(text);
   });
+
+  it('drops impossible out-of-range WRS% (e.g. 1000%) from EMR output and flags it', async () => {
+    const res = await extract(
+      reportWithSpeechTable(),
+      fakeOcr(HEADER, { value: 1000, confidence: 0.9, raw: '1000', unread: false }),
+    );
+    expect(res.right.speech.wrs_percent).toBeNull();
+    expect(res.right.speech.needs_review).toBe(true);
+    expect(res.right.speech.review_reasons.join()).toContain('WRS% 범위 이상');
+    expect(formatEmrText(res, 'basic')).not.toContain('1000%');
+  });
 });
 
 describe('Test date selection', () => {

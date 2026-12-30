@@ -379,13 +379,15 @@ function evalBcBracket(
   }
   if (backClear === 0) return 0;
 
-  const openX = xSpine + sign * Math.max(2.2, serifW * 0.55);
   let openClear = 0;
-  for (const oy of [cy - halfH * 0.35, cy, cy + halfH * 0.35]) {
-    const xi = Math.round(openX);
-    const yi = Math.round(oy);
-    if (xi >= 0 && xi < w && yi >= 0 && yi < h && dm[yi * w + xi] > Math.max(1.1, serifW * 0.16)) {
-      openClear++;
+  for (const openFrac of [0.55, 0.85]) {
+    const openX = xSpine + sign * Math.max(2.2, serifW * openFrac);
+    for (const oy of [cy - halfH * 0.35, cy, cy + halfH * 0.35]) {
+      const xi = Math.round(openX);
+      const yi = Math.round(oy);
+      if (xi >= 0 && xi < w && yi >= 0 && yi < h && dm[yi * w + xi] > Math.max(1.1, serifW * 0.16)) {
+        openClear++;
+      }
     }
   }
   if (openClear === 0) return 0;
@@ -397,7 +399,7 @@ function evalBcBracket(
       0.24 * sBb +
       0.06 * sCorners +
       0.04 * (backClear / 2) +
-      0.04 * (openClear / 3),
+      0.04 * Math.min(1, openClear / 3),
   );
 }
 

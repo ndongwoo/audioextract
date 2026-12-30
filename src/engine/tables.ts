@@ -373,30 +373,52 @@ export async function extractMaskingTable(
 }
 
 /** Flag a speech-table cell that was unreadable, read with low confidence, or read as negative. */
-function checkSpeechCell(sp: SpeechResult, label: string, cell: NumberCell): void {
+function checkSpeechCell(sp: SpeechResult, label: string, cell: NumberCell): boolean {
   let reason: string | null = null;
-  if (cell.unread) reason = `${label} 판독 실패: 원본 확인`;
-  else if (cell.value === null) return;
-  else if (cell.confidence < MIN_OCR_CONFIDENCE) {
-    reason = `${label} OCR 신뢰도 낮음 (${cell.confidence.toFixed(2)})`;
-  } else if (cell.value < 0) reason = `${label} 음수 판독 (${cell.value}): 원본 확인`;
-  if (!reason) return;
+  let unreliable = false;
+  if (cell.unread) {
+    reason = `${label} 판독 실패: 원본 확인`;
+    unreliable = true;
+  } else if (cell.value === null) {
+    return true;
+  } else if (cell.confidence < MIN_OCR_CONFIDENCE) {
+    reason = `${label} OCR 신뢰도 낮음 (${cell.raw || cell.value}, ${cell.confidence.toFixed(2)})`;
+    unreliable = true;
+  } else if (cell.value < 0) {
+    reason = `${label} 음수 판독 (${cell.value}): 원본 확인`;
+    unreliable = true;
+  }
+  if (!reason) return true;
   sp.needs_review = true;
   sp.review_reasons.push(reason);
+  return !unreliable;
 }
 
 function validateSpeechRanges(sp: SpeechResult): void {
   if (sp.srt_db !== null && (sp.srt_db < -10 || sp.srt_db > 120)) {
     sp.needs_review = true;
-    sp.review_reasons.push(`SRT 범위 이상 (${sp.srt_db} dB)`);
+    sp.review_reasons.push(`SRT 범위 이상 (${sp.srt_db} dB): 원본 확인`);
+    sp.srt_db = null;
   }
   if (sp.wrs_percent !== null && (sp.wrs_percent < 0 || sp.wrs_percent > 100)) {
     sp.needs_review = true;
-    sp.review_reasons.push(`WRS% 범위 이상 (${sp.wrs_percent}%)`);
+    sp.review_reasons.push(`WRS% 범위 이상 (${sp.wrs_percent}%): 원본 확인`);
+    sp.wrs_percent = null;
   }
   if (sp.wrs_level_db !== null && (sp.wrs_level_db < -10 || sp.wrs_level_db > 125)) {
     sp.needs_review = true;
-    sp.review_reasons.push(`WRS 제시강도 범위 이상 (${sp.wrs_level_db} dB)`);
+    sp.review_reasons.push(`WRS 제시강도 범위 이상 (${sp.wrs_level_db} dB): 원본 확인`);
+    sp.wrs_level_db = null;
+  }
+  if (sp.srt_masking_db !== null && (sp.srt_masking_db < 0 || sp.srt_masking_db > 120)) {
+    sp.needs_review = true;
+    sp.review_reasons.push(`SRT 차폐 범위 이상 (${sp.srt_masking_db} dB): 원본 확인`);
+    sp.srt_masking_db = null;
+  }
+  if (sp.wrs_masking_db !== null && (sp.wrs_masking_db < 0 || sp.wrs_masking_db > 120)) {
+    sp.needs_review = true;
+    sp.review_reasons.push(`WRS 차폐 범위 이상 (${sp.wrs_masking_db} dB): 원본 확인`);
+    sp.wrs_masking_db = null;
   }
 }
 
@@ -526,10 +548,10 @@ export async function extractSpeechHearingClinicA(
         checkSpeechCell(sp, 'SRT', db);
         checkSpeechCell(sp, 'SRT 차폐', em);
       } else {
-        sp.wrs_percent = pct.value !== null ? Math.round(pct.value * 10) / 10 : null;
+        const pctOk = checkSpeechCell(sp, 'WRS%', pct);
+        sp.wrs_percent = pctOk && pct.value !== null ? Math.round(pct.value * 10) / 10 : null;
         sp.wrs_level_db = db.value !== null ? Math.round(db.value) : null;
         sp.wrs_masking_db = em.value !== null ? Math.round(em.value) : null;
-        checkSpeechCell(sp, 'WRS%', pct);
         checkSpeechCell(sp, 'WRS 제시강도', db);
         checkSpeechCell(sp, 'WRS 차폐', em);
       }
@@ -766,11 +788,15 @@ export async function extractSpeechOtosuite(
         });
       }
     } else if (isWrsRow) {
-      checkSpeechCell(targetSp, 'WRS%', scRes);
-      checkSpeechCell(targetSp, 'WRS 제시강도', dbRes);
+      const scOk = checkSpeechCell(targetSp, 'WRS%', scRes);
+      const dbOk = checkSpeechCell(targetSp, 'WRS 제시강도', dbRes);
       checkSpeechCell(targetSp, 'WRS 차폐', emRes);
-      targetSp.wrs_level_db = dbRes.value !== null ? Math.round(dbRes.value) : null;
-      targetSp.wrs_percent = scRes.value !== null ? Math.round(scRes.value * 10) / 10 : null;
+      targetSp.wrs_level_db = dbOk && dbRes.value !== null ? Math.round(dbRes.value) : null;
+      // Preserve out-of-range value briefly so validateSpeechRanges reports the exact bad reading before clearing it
+      targetSp.wrs_percent =
+        scRes.value !== null && (scOk || scRes.value > 100)
+          ? Math.round(scRes.value * 10) / 10
+          : null;
       if (emRes.value !== null) targetSp.wrs_masking_db = Math.round(emRes.value);
       if (dbRes.value !== null) {
         debugRegions.push({
