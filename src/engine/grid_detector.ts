@@ -118,11 +118,39 @@ export function detectPlotRects(img: RgbaImage): Array<[number, number, number, 
       if (bw > w * 0.24 && bw < w * 0.49 && bh > h * 0.18 && bh < h * 0.92) {
         const aspect = bw / Math.max(1, bh);
         if (aspect >= 0.7 && aspect <= 1.28) {
-          const rx = x + dilRad;
-          const ry = y + dilRad + yStart;
-          const rrw = Math.max(10, bw - 2 * dilRad);
-          const rrh = Math.max(10, bh - 2 * dilRad);
-          candidates.push([rx, ry, rrw, rrh]);
+          let x1 = x + dilRad;
+          let y1 = y + dilRad;
+          let x2 = x + bw - 1 - dilRad;
+          let y2 = y + bh - 1 - dilRad;
+
+          // Snap each border inward past any touching axis labels (e.g. Y-axis numbers) to the
+          // true continuous outer frame line (>= 55% coverage along that edge).
+          const curH = Math.max(1, y2 - y1 + 1);
+          const curW = Math.max(1, x2 - x1 + 1);
+          const maxTrimX = Math.floor(curW * 0.12);
+          const maxTrimY = Math.floor(curH * 0.12);
+          const colCov = (cx: number) => {
+            let cnt = 0;
+            for (let cy = y1; cy <= y2; cy++) if (vLines[cy * rw + cx]) cnt++;
+            return cnt / curH;
+          };
+          const rowCov = (cy: number) => {
+            let cnt = 0;
+            const ro = cy * rw;
+            for (let cx = x1; cx <= x2; cx++) if (hLines[ro + cx]) cnt++;
+            return cnt / curW;
+          };
+          for (let t = 0; t < maxTrimX && colCov(x1) < 0.55; t++) x1++;
+          for (let t = 0; t < maxTrimX && colCov(x2) < 0.55; t++) x2--;
+          for (let t = 0; t < maxTrimY && rowCov(y1) < 0.55; t++) y1++;
+          for (let t = 0; t < maxTrimY && rowCov(y2) < 0.55; t++) y2--;
+
+          const rrw = Math.max(10, x2 - x1 + 1);
+          const rrh = Math.max(10, y2 - y1 + 1);
+          const refAspect = rrw / Math.max(1, rrh);
+          if (refAspect >= 0.7 && refAspect <= 1.28) {
+            candidates.push([x1, y1 + yStart, rrw, rrh]);
+          }
         }
       }
     }

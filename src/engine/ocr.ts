@@ -234,6 +234,7 @@ export class OcrEngine {
     crop: RgbaImage,
     allowDecimal = false,
     allowNegative = false,
+    validRange?: [number, number],
   ): Promise<NumberCell> {
     if (!hasInk(crop)) {
       return { value: null, confidence: 1.0, raw: '', unread: false };
@@ -279,14 +280,18 @@ export class OcrEngine {
           // If the ink bounding box is clearly wide enough for 2+ digits, penalize a
           // single-digit read so a clipped digit does not beat a genuine multi-digit read.
           const isPartial = expectMultiDigit && cleaned.length === 1;
-          const rank = isPartial ? confidence * 0.5 : confidence;
+          const outOfRange =
+            validRange !== undefined && (val < validRange[0] || val > validRange[1]);
+          let rank = confidence;
+          if (isPartial) rank *= 0.5;
+          if (outOfRange) rank *= 0.25;
           if (rank > bestRank || bestVal === null) {
             bestVal = val;
             bestConf = confidence;
             bestRaw = cleaned;
             bestRank = rank;
           }
-          if (confidence >= 0.72 && !isPartial) break;
+          if (confidence >= 0.72 && !isPartial && !outOfRange) break;
         }
       }
     };

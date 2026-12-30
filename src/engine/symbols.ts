@@ -955,8 +955,12 @@ export function detectSymbolsForEar(
 
   const nrSign = grid.ear === 'right' ? -1 : 1;
   for (const [freqStr, pt] of Object.entries(acResults)) {
-    const g = acGeom.get(Number(freqStr));
+    const freq = Number(freqStr);
+    const g = acGeom.get(freq);
     if (!g) continue;
+    // Physical audiometer output floor: AC scale-out (NR) cannot occur at mild/moderate levels
+    const minAcNrDb = freq <= 250 ? 60 : 80;
+    if (pt.threshold_db === null || pt.threshold_db < minAcNrDb) continue;
     let nrAx: number;
     let nrAy: number;
     if (g.sym === 'triangle') {
@@ -979,8 +983,12 @@ export function detectSymbolsForEar(
   }
 
   for (const [freqStr, pt] of Object.entries(bcResults)) {
-    const g = bcGeom.get(Number(freqStr));
+    const freq = Number(freqStr);
+    const g = bcGeom.get(freq);
     if (!g) continue;
+    // Physical audiometer output floor: BC scale-out (NR) cannot occur below 35 dB (250Hz) / 50 dB (>=500Hz)
+    const minBcNrDb = freq <= 250 ? 35 : 50;
+    if (pt.threshold_db === null || pt.threshold_db < minBcNrDb) continue;
     const nrAx = g.xf;
     const nrAy = g.yf + g.hh * (pt.masked ? 0.9 : 0.5);
     const [isNr, nrConf] = detectNrFromResidual(bcResidual, distMap, rw, rh, nrAx, nrAy, grid.ear, db10);

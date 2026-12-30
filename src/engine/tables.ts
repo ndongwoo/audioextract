@@ -810,9 +810,29 @@ export async function extractSpeechOtosuite(
         unread: false,
       };
     } else {
-      dbRes = await ocr.recognizeNumberCell(dbCrop, false, true);
+      dbRes = await ocr.recognizeNumberCell(dbCrop, false, true, [-10, 125]);
     }
-    const scRes = await ocr.recognizeNumberCell(scCrop, true, false);
+    const scRes = await ocr.recognizeNumberCell(scCrop, true, false, [0, 100]);
+
+    // OTOsuite always formats WRS Score with 1 decimal place (e.g. "100.0", "92.0").
+    // On low-res captures the 1px decimal dot can vanish so Tesseract reads "1000" or "920" at high confidence.
+    let dotRecovered = false;
+    if (
+      scRes.value !== null &&
+      scRes.value > 100 &&
+      scRes.value <= 1000 &&
+      scRes.value % 10 === 0 &&
+      scRes.confidence >= 0.7 &&
+      /^\d{3,4}$/.test(scRes.raw)
+    ) {
+      const origRaw = scRes.raw;
+      scRes.value = scRes.value / 10;
+      scRes.raw = `${scRes.value.toFixed(1)}`;
+      dotRecovered = true;
+      targetSp.needs_review = true;
+      targetSp.review_reasons.push(`WRS% 소수점 누락 보정 (${origRaw}→${scRes.value}%): 원본 확인`);
+    }
+    void dotRecovered;
 
     const isWrsRow = tUp.includes('WRS') || tUp.includes('SDS') || scRes.value !== null || scRes.unread;
     const isSrtRow = tUp.includes('SRT') || (!isWrsRow && (dbRes.value !== null || dbRes.unread));
