@@ -2,7 +2,7 @@
 
 EMR에 저장된 청력검사 결과 이미지(**Hearing-Clinic A**, **OTOsuite**)에서 순음청력검사(AC/BC 역치, Masking 여부, No Response, Masking Level dB EM) 및 어음청력검사(SRT, WRS, 제시 강도), 검사일, 신뢰도(Reliability)를 **브라우저 안에서 100% 오프라인**으로 추출하는 정적 웹앱입니다.
 
-- **배포 주소**: https://ndongwoo.github.io/audioextract/
+- **배포 주소**: https://nam.md/audioextract/
 - **서버가 없습니다**: 이미지와 추출 결과는 브라우저의 Web Worker 메모리 안에서만 처리되며 외부 서버로 전송되지 않습니다(`Content-Security-Policy: connect-src 'self'`).
 - **설치 불필요**: EMR 화면을 캡처한 뒤 **`Ctrl+V`** 로 붙여넣거나, 저장된 이미지 파일을 드래그 앤 드롭하면 1초 이내로 즉시 추출됩니다.
 
