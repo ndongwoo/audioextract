@@ -115,24 +115,94 @@ export function createEmptyEar(ear: EarSide): EarResult {
   };
 }
 
-export function computePta4(ear: EarResult): number | null {
-  const vals: number[] = [];
-  for (const f of [500, 1000, 2000, 4000]) {
-    const pt = ear.ac[f];
-    if (pt && pt.threshold_db !== null) vals.push(pt.threshold_db);
+export type AvgResult =
+  | { kind: 'value'; value: number }
+  | { kind: 'so' }
+  | { kind: 'missing' };
+
+export type FreqWeights = ReadonlyArray<readonly [number, number]>;
+
+export const WEIGHTS_3FREQ: FreqWeights = [
+  [500, 1],
+  [1000, 1],
+  [2000, 1],
+];
+
+export const WEIGHTS_4FREQ: FreqWeights = [
+  [500, 1],
+  [1000, 1],
+  [2000, 1],
+  [4000, 1],
+];
+
+export const WEIGHTS_6FREQ: FreqWeights = [
+  [500, 1],
+  [1000, 2],
+  [2000, 2],
+  [4000, 1],
+];
+
+/**
+ * Unrounded weighted pure-tone average; the single source of the NR / missing rules.
+ * - If ANY constituent frequency has `no_response === true`, returns `{ kind: 'so' }`.
+ * - If ANY constituent frequency is missing (and none is NR), returns `{ kind: 'missing' }`.
+ */
+function weightedMean(
+  points: Record<number, ThresholdPoint>,
+  weights: FreqWeights,
+): AvgResult {
+  let missing = false;
+  let weightedSum = 0;
+  let totalWeight = 0;
+  for (const [freq, w] of weights) {
+    const pt = points[freq];
+    if (pt?.no_response) return { kind: 'so' };
+    if (!pt || pt.threshold_db === null) {
+      missing = true;
+      continue;
+    }
+    weightedSum += pt.threshold_db * w;
+    totalWeight += w;
   }
-  if (vals.length < 4) return null;
-  return Math.round((vals.reduce((a, b) => a + b, 0) / 4) * 10) / 10;
+  if (missing || totalWeight <= 0) return { kind: 'missing' };
+  return { kind: 'value', value: weightedSum / totalWeight };
 }
 
-export function computePta3(ear: EarResult): number | null {
-  const vals: number[] = [];
-  for (const f of [500, 1000, 2000]) {
-    const pt = ear.ac[f];
-    if (pt && pt.threshold_db !== null) vals.push(pt.threshold_db);
-  }
-  if (vals.length < 3) return null;
-  return Math.round((vals.reduce((a, b) => a + b, 0) / 3) * 10) / 10;
+/**
+ * Weighted average with the decimal part truncated (버림), as used in EMR summaries.
+ * Supports 3분법, 4분법 and 6분법 (장애진단/산재용) through the WEIGHTS_* tables.
+ */
+export function calcWeightedAvg(
+  points: Record<number, ThresholdPoint>,
+  weights: FreqWeights,
+): AvgResult {
+  const avg = weightedMean(points, weights);
+  return avg.kind === 'value' ? { kind: 'value', value: Math.trunc(avg.value) } : avg;
+}
+
+function computePta(ear: EarResult, weights: FreqWeights): AvgResult {
+  const avg = weightedMean(ear.ac, weights);
+  return avg.kind === 'value' ? { kind: 'value', value: Math.round(avg.value * 10) / 10 } : avg;
+}
+
+/** AC averages to one decimal place, for the detailed summary, result cards and CSV. */
+export function computePta4(ear: EarResult): AvgResult {
+  return computePta(ear, WEIGHTS_4FREQ);
+}
+
+export function computePta3(ear: EarResult): AvgResult {
+  return computePta(ear, WEIGHTS_3FREQ);
+}
+
+export function formatPta(avg: AvgResult, missingText = '-'): string {
+  if (avg.kind === 'so') return 's.o';
+  if (avg.kind === 'missing') return missingText;
+  return `${avg.value.toFixed(1)} dB`;
+}
+
+/** PTA frequencies with no threshold: a missed symbol looks the same as an untested frequency. */
+function missingPtaFreqs(points: Record<number, ThresholdPoint>): number[] {
+  return WEIGHTS_3FREQ.map(([f]) => f).filter((f) => (points[f]?.threshold_db ?? null) === null);
 }
 
 export function collectReviewItems(res: AudiogramResult): ReviewItem[] {
@@ -142,6 +212,23 @@ export function collectReviewItems(res: AudiogramResult): ReviewItem[] {
   }
   for (const earRes of [res.right, res.left]) {
     const side = earRes.ear === 'right' ? 'Right' : 'Left';
+    // Derived from the current values, so the item disappears once the user fills them in
+    const missingAc = missingPtaFreqs(earRes.ac);
+    if (missingAc.length) {
+      items.push({
+        level: 'WARNING',
+        location: `${side} AC`,
+        message: `${missingAc.join('·')}Hz 역치 없음 (미측정 또는 기호 검출 실패): 원본 확인`,
+      });
+    }
+    const missingBc = missingPtaFreqs(earRes.bc);
+    if (missingBc.length && Object.keys(earRes.bc).length) {
+      items.push({
+        level: 'WARNING',
+        location: `${side} BC`,
+        message: `${missingBc.join('·')}Hz 역치 없음 (미측정 또는 기호 검출 실패): 원본 확인`,
+      });
+    }
     for (const [condName, map] of [
       ['AC', earRes.ac],
       ['BC', earRes.bc],

@@ -71,6 +71,8 @@ interface ProcessedRecord {
   name: string;
   sourceCanvas: HTMLCanvasElement;
   result: AudiogramResult;
+  /** The user changed a value by hand. */
+  edited: boolean;
 }
 
 interface QueuedFile {
@@ -181,6 +183,7 @@ function runWorkerJob(
   rgbaBuffer: ArrayBuffer,
   batchDone: number,
   batchTotal: number,
+  forcedForm?: FormType,
 ): Promise<AudiogramResult> {
   return new Promise((resolve, reject) => {
     const w = getWorker();
@@ -216,6 +219,7 @@ function runWorkerJob(
       height,
       rgbaBuffer,
       baseUrl: baseUrlForAssets(),
+      forcedForm,
     };
     w.postMessage(payload, [rgbaBuffer]);
   });
@@ -256,6 +260,7 @@ async function processQueue(files: QueuedFile[], append: boolean): Promise<void>
         name: q.name,
         sourceCanvas: decoded.canvas,
         result: res,
+        edited: false,
       });
       activeIdx = records.length - 1;
       renderActive();
@@ -451,9 +456,13 @@ function renderActive() {
   metaDate.value = res.test_date ?? '';
   metaRel.value = res.reliability ?? '';
 
-  renderPtaTable(tabRight, res.right, 'right', refreshDerivedViews);
-  renderPtaTable(tabLeft, res.left, 'left', refreshDerivedViews);
-  renderSpeechTable(tabSpeech, res, refreshDerivedViews);
+  const onMutated = () => {
+    rec.edited = true;
+    refreshDerivedViews();
+  };
+  renderPtaTable(tabRight, res.right, 'right', onMutated);
+  renderPtaTable(tabLeft, res.left, 'left', onMutated);
+  renderSpeechTable(tabSpeech, res, onMutated);
   renderSummary(summaryRoot, res);
   renderFindings(findingsRoot, res);
   emrText.value = formatEmrText(res, activeEmrFormatId);
@@ -463,22 +472,68 @@ function renderActive() {
   fitCanvas();
 }
 
+/** Symbol sizes and table layout depend on the form, so a new form means a new extraction. */
+async function reextractWithForm(rec: ProcessedRecord, form: FormType): Promise<void> {
+  if (
+    running ||
+    (rec.edited &&
+      !window.confirm('양식을 바꾸면 다시 추출하며, 직접 수정한 값은 사라집니다. 계속할까요?'))
+  ) {
+    metaForm.value = rec.result.form_type;
+    return;
+  }
+  running = true;
+  startBtn.disabled = true;
+  pasteBtn.disabled = true;
+  metaForm.disabled = true;
+  inputStatus.textContent = '선택한 양식으로 다시 추출하는 중입니다';
+  inputStatus.className = 'status';
+  progressCard.classList.remove('hidden');
+  try {
+    const { sourceCanvas: canvas } = rec;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Canvas 2D 컨텍스트를 생성할 수 없습니다.');
+    const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    rec.result = await runWorkerJob(
+      rec.name,
+      canvas.width,
+      canvas.height,
+      data.buffer,
+      0,
+      1,
+      form,
+    );
+    rec.edited = false;
+    inputStatus.textContent = `${form} 양식으로 다시 추출했습니다`;
+    inputStatus.className = 'status ok';
+  } catch (err) {
+    inputStatus.textContent = `다시 추출 실패: ${err instanceof Error ? err.message : String(err)}`;
+    inputStatus.className = 'status bad';
+  } finally {
+    running = false;
+    startBtn.disabled = pendingFiles.length === 0;
+    pasteBtn.disabled = false;
+    metaForm.disabled = false;
+  }
+  renderActive();
+}
+
 // Metadata edits
 metaForm.addEventListener('change', () => {
   const rec = records[activeIdx];
-  if (!rec) return;
-  rec.result.form_type = metaForm.value as FormType;
-  refreshDerivedViews();
+  if (rec) void reextractWithForm(rec, metaForm.value as FormType);
 });
 metaDate.addEventListener('input', () => {
   const rec = records[activeIdx];
   if (!rec) return;
+  rec.edited = true;
   rec.result.test_date = metaDate.value.trim() || null;
   refreshDerivedViews();
 });
 metaRel.addEventListener('input', () => {
   const rec = records[activeIdx];
   if (!rec) return;
+  rec.edited = true;
   rec.result.reliability = metaRel.value.trim() || null;
   refreshDerivedViews();
 });

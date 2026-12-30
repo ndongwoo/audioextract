@@ -13,12 +13,24 @@
 
 import {
   type AudiogramResult,
+  type AvgResult,
+  calcWeightedAvg,
   collectReviewItems,
   computePta3,
   computePta4,
   type EarResult,
+  formatPta,
   SUPPORTED_FREQUENCIES,
   type ThresholdPoint,
+  WEIGHTS_3FREQ,
+} from './models.ts';
+
+export {
+  type AvgResult,
+  calcWeightedAvg,
+  WEIGHTS_3FREQ,
+  WEIGHTS_4FREQ,
+  WEIGHTS_6FREQ,
 } from './models.ts';
 
 export interface EmrFormatDefinition {
@@ -28,69 +40,6 @@ export interface EmrFormatDefinition {
   multiline: boolean;
   format: (result: AudiogramResult) => string;
 }
-
-export type AvgResult =
-  | { kind: 'value'; value: number }
-  | { kind: 'so' }
-  | { kind: 'missing' };
-
-/**
- * Compute weighted pure-tone average over given (frequency_hz, weight) pairs.
- * - If ANY constituent frequency has `no_response === true`, returns `{ kind: 'so' }`.
- * - If ANY constituent frequency is missing (and none is NR), returns `{ kind: 'missing' }`.
- * - Otherwise truncates decimal part (버림) and returns `{ kind: 'value', value }`.
- *
- * Supports:
- * - 3분법: [[500, 1], [1000, 1], [2000, 1]]
- * - 4분법: [[500, 1], [1000, 1], [2000, 1], [4000, 1]]
- * - 6분법 (장애진단/산재용): [[500, 1], [1000, 2], [2000, 2], [4000, 1]]
- */
-export function calcWeightedAvg(
-  points: Record<number, ThresholdPoint>,
-  weights: ReadonlyArray<readonly [number, number]>,
-): AvgResult {
-  let hasNr = false;
-  let missing = false;
-  let weightedSum = 0;
-  let totalWeight = 0;
-
-  for (const [freq, w] of weights) {
-    const pt = points[freq];
-    if (!pt || pt.threshold_db === null) {
-      missing = true;
-      continue;
-    }
-    if (pt.no_response) {
-      hasNr = true;
-    }
-    weightedSum += pt.threshold_db * w;
-    totalWeight += w;
-  }
-
-  if (hasNr) return { kind: 'so' };
-  if (missing || totalWeight <= 0) return { kind: 'missing' };
-  return { kind: 'value', value: Math.trunc(weightedSum / totalWeight) };
-}
-
-export const WEIGHTS_3FREQ: ReadonlyArray<readonly [number, number]> = [
-  [500, 1],
-  [1000, 1],
-  [2000, 1],
-];
-
-export const WEIGHTS_4FREQ: ReadonlyArray<readonly [number, number]> = [
-  [500, 1],
-  [1000, 1],
-  [2000, 1],
-  [4000, 1],
-];
-
-export const WEIGHTS_6FREQ: ReadonlyArray<readonly [number, number]> = [
-  [500, 1],
-  [1000, 2],
-  [2000, 2],
-  [4000, 1],
-];
 
 export function formatAvgToken(avg: AvgResult): string {
   if (avg.kind === 'so') return 's.o';
@@ -139,8 +88,8 @@ function fmtEarBlockFull(title: string, ear: EarResult): string[] {
   const pta4 = computePta4(ear);
   const pta3 = computePta3(ear);
   const ptaParts: string[] = [];
-  if (pta4 !== null) ptaParts.push(`PTA4 ${pta4.toFixed(1)} dB`);
-  if (pta3 !== null) ptaParts.push(`PTA3 ${pta3.toFixed(1)} dB`);
+  if (pta4.kind !== 'missing') ptaParts.push(`PTA4 ${formatPta(pta4)}`);
+  if (pta3.kind !== 'missing') ptaParts.push(`PTA3 ${formatPta(pta3)}`);
   lines.push(`[${title}]${ptaParts.length ? ` (${ptaParts.join(', ')})` : ''}`);
 
   const acParts = SUPPORTED_FREQUENCIES.filter((f) => ear.ac[f]).map(

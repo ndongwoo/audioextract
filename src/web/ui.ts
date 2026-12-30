@@ -7,6 +7,7 @@ import {
   computePta4,
   type EarResult,
   type EarSide,
+  formatPta,
   SUPPORTED_FREQUENCIES,
   type ThresholdPoint,
 } from '../engine/models.ts';
@@ -32,12 +33,12 @@ export function renderSummary(root: HTMLElement, res: AudiogramResult): void {
   const rSp = res.right.speech;
   const rCard = el('div', 'stat RIGHT');
   rCard.append(
-    el('span', 'n', rPta4 !== null ? `${rPta4.toFixed(1)} dB` : '미산출'),
+    el('span', 'n', formatPta(rPta4, '미산출')),
     el('span', '', 'Right PTA4 (우측)'),
     el(
       'span',
       'detail',
-      `PTA3 ${rPta3 !== null ? `${rPta3.toFixed(1)}dB` : '-'} · SRT ${rSp.srt_db ?? '-'} · WRS ${rSp.wrs_percent !== null ? `${rSp.wrs_percent}%` : '-'}`,
+      `PTA3 ${formatPta(rPta3)} · SRT ${rSp.srt_db ?? '-'} · WRS ${rSp.wrs_percent !== null ? `${rSp.wrs_percent}%` : '-'}`,
     ),
   );
   cards.append(rCard);
@@ -48,12 +49,12 @@ export function renderSummary(root: HTMLElement, res: AudiogramResult): void {
   const lSp = res.left.speech;
   const lCard = el('div', 'stat LEFT');
   lCard.append(
-    el('span', 'n', lPta4 !== null ? `${lPta4.toFixed(1)} dB` : '미산출'),
+    el('span', 'n', formatPta(lPta4, '미산출')),
     el('span', '', 'Left PTA4 (좌측)'),
     el(
       'span',
       'detail',
-      `PTA3 ${lPta3 !== null ? `${lPta3.toFixed(1)}dB` : '-'} · SRT ${lSp.srt_db ?? '-'} · WRS ${lSp.wrs_percent !== null ? `${lSp.wrs_percent}%` : '-'}`,
+      `PTA3 ${formatPta(lPta3)} · SRT ${lSp.srt_db ?? '-'} · WRS ${lSp.wrs_percent !== null ? `${lSp.wrs_percent}%` : '-'}`,
     ),
   );
   cards.append(lCard);
@@ -113,39 +114,44 @@ export function renderPtaTable(
 
   const tbody = el('tbody');
   for (const freq of SUPPORTED_FREQUENCIES) {
-    const ac = earRes.ac[freq];
-    const bc = earRes.bc[freq];
-    const mAc =
-      ac && ac.masking_level_db !== null ? ac.masking_level_db : earRes.masking_table_ac[freq];
-    const mBc =
-      bc && bc.masking_level_db !== null ? bc.masking_level_db : earRes.masking_table_bc[freq];
+    const tr = el('tr');
+    const statusBadge = el('span');
+    // Inputs are updated in place (not rebuilt) so that focus and an in-progress click survive
+    const syncs: Array<() => void> = [];
 
-    const rowReview = Boolean((ac && ac.needs_review) || (bc && bc.needs_review));
-    const tr = el('tr', rowReview ? 'row-review' : '');
-    const reasons: string[] = [];
-    if (ac && ac.review_reasons.length) reasons.push(`AC: ${ac.review_reasons.join('; ')}`);
-    if (bc && bc.review_reasons.length) reasons.push(`BC: ${bc.review_reasons.join('; ')}`);
-    if (reasons.length) tr.title = reasons.join('\n');
+    const syncRow = () => {
+      for (const sync of syncs) sync();
+      const ac = earRes.ac[freq];
+      const bc = earRes.bc[freq];
+      const rowReview = Boolean(ac?.needs_review || bc?.needs_review);
+      const reasons: string[] = [];
+      if (ac?.review_reasons.length) reasons.push(`AC: ${ac.review_reasons.join('; ')}`);
+      if (bc?.review_reasons.length) reasons.push(`BC: ${bc.review_reasons.join('; ')}`);
+      tr.className = rowReview ? 'row-review' : '';
+      tr.title = reasons.join('\n');
+      statusBadge.className = rowReview ? 'lvl WARNING' : 'lvl OK';
+      statusBadge.textContent = rowReview ? '검토' : '정상';
+    };
 
     tr.append(el('td', '', String(freq)));
 
     const makeNumInput = (
-      val: number | undefined | null,
+      get: () => number | undefined | null,
       onChange: (num: number | null) => void,
     ): HTMLTableCellElement => {
       const td = el('td');
       const inp = el('input', 'cell-num');
       inp.type = 'text';
       inp.inputMode = 'numeric';
-      inp.value = val !== undefined && val !== null ? String(val) : '';
+      syncs.push(() => {
+        inp.value = String(get() ?? '');
+      });
       inp.addEventListener('change', () => {
         const s = inp.value.trim();
-        if (!s) {
-          onChange(null);
-        } else {
-          const n = Number(s);
-          if (Number.isFinite(n)) onChange(Math.round(n));
-        }
+        const n = Number(s);
+        if (!s) onChange(null);
+        else if (Number.isFinite(n)) onChange(Math.round(n));
+        syncRow();
         onMutated();
       });
       td.append(inp);
@@ -153,17 +159,22 @@ export function renderPtaTable(
     };
 
     const makeCheck = (
-      checked: boolean,
-      disabled: boolean,
-      onChange: (val: boolean) => void,
+      cond: 'AC' | 'BC',
+      field: 'masked' | 'no_response',
     ): HTMLTableCellElement => {
+      const map = cond === 'AC' ? earRes.ac : earRes.bc;
       const td = el('td');
       const cb = el('input');
       cb.type = 'checkbox';
-      cb.checked = checked;
-      cb.disabled = disabled;
+      syncs.push(() => {
+        const pt = map[freq];
+        cb.checked = Boolean(pt?.[field]);
+        cb.disabled = !pt;
+      });
       cb.addEventListener('change', () => {
-        onChange(cb.checked);
+        const pt = map[freq];
+        if (pt) pt[field] = cb.checked;
+        syncRow();
         onMutated();
       });
       td.append(cb);
@@ -202,57 +213,40 @@ export function renderPtaTable(
       return pt;
     };
 
-    // AC columns
-    tr.append(
-      makeNumInput(ac?.threshold_db, (n) => {
-        if (n === null) delete earRes.ac[freq];
-        else ensurePoint('AC', n);
-      }),
-      makeCheck(Boolean(ac?.masked), !ac, (v) => {
-        if (earRes.ac[freq]) earRes.ac[freq].masked = v;
-      }),
-      makeCheck(Boolean(ac?.no_response), !ac, (v) => {
-        if (earRes.ac[freq]) earRes.ac[freq].no_response = v;
-      }),
-      makeNumInput(mAc, (n) => {
-        if (n === null) {
-          delete earRes.masking_table_ac[freq];
-          if (earRes.ac[freq]) earRes.ac[freq].masking_level_db = null;
-        } else {
-          earRes.masking_table_ac[freq] = n;
-          if (earRes.ac[freq]) earRes.ac[freq].masking_level_db = n;
-        }
-      }),
-    );
-
-    // BC columns
-    tr.append(
-      makeNumInput(bc?.threshold_db, (n) => {
-        if (n === null) delete earRes.bc[freq];
-        else ensurePoint('BC', n);
-      }),
-      makeCheck(Boolean(bc?.masked), !bc, (v) => {
-        if (earRes.bc[freq]) earRes.bc[freq].masked = v;
-      }),
-      makeCheck(Boolean(bc?.no_response), !bc, (v) => {
-        if (earRes.bc[freq]) earRes.bc[freq].no_response = v;
-      }),
-      makeNumInput(mBc, (n) => {
-        if (n === null) {
-          delete earRes.masking_table_bc[freq];
-          if (earRes.bc[freq]) earRes.bc[freq].masking_level_db = null;
-        } else {
-          earRes.masking_table_bc[freq] = n;
-          if (earRes.bc[freq]) earRes.bc[freq].masking_level_db = n;
-        }
-      }),
-    );
+    const addColumns = (cond: 'AC' | 'BC') => {
+      const map = cond === 'AC' ? earRes.ac : earRes.bc;
+      const maskTable = cond === 'AC' ? earRes.masking_table_ac : earRes.masking_table_bc;
+      tr.append(
+        makeNumInput(
+          () => map[freq]?.threshold_db,
+          (n) => {
+            if (n === null) delete map[freq];
+            else ensurePoint(cond, n);
+          },
+        ),
+        makeCheck(cond, 'masked'),
+        makeCheck(cond, 'no_response'),
+        makeNumInput(
+          () => map[freq]?.masking_level_db ?? maskTable[freq],
+          (n) => {
+            if (n === null) delete maskTable[freq];
+            else maskTable[freq] = n;
+            const pt = map[freq];
+            if (!pt) return;
+            pt.masking_level_db = n;
+            pt.review_reasons = pt.review_reasons.filter((r) => !r.startsWith('EM 판독'));
+            pt.needs_review = pt.review_reasons.length > 0;
+          },
+        ),
+      );
+    };
+    addColumns('AC');
+    addColumns('BC');
 
     const statusTd = el('td');
-    statusTd.append(
-      el('span', rowReview ? 'lvl WARNING' : 'lvl OK', rowReview ? '검토' : '정상'),
-    );
+    statusTd.append(statusBadge);
     tr.append(statusTd);
+    syncRow();
     tbody.append(tr);
   }
 

@@ -2,6 +2,7 @@
 
 import {
   type AudiogramResult,
+  type AvgResult,
   SUPPORTED_FREQUENCIES,
   collectReviewItems,
   computePta3,
@@ -25,6 +26,11 @@ export {
   type AvgResult,
   type EmrFormatDefinition,
 } from './emr_formats.ts';
+
+/** Blank when NR is included; the *_NR columns tell that apart from an unmeasured PTA. */
+function ptaCell(avg: AvgResult): number | '' {
+  return avg.kind === 'value' ? avg.value : '';
+}
 
 function csvEsc(v: unknown): string {
   const s = v === null || v === undefined ? '' : String(v);
@@ -66,6 +72,8 @@ export function buildCsvString(results: AudiogramResult[]): string {
     }
   }
   headers.push('review_reasons');
+  // Appended last so that existing column positions do not move
+  headers.push('R_PTA3_NR', 'R_PTA4_NR', 'L_PTA3_NR', 'L_PTA4_NR');
 
   const lines = [headers.map(csvEsc).join(',')];
   for (const r of results) {
@@ -77,15 +85,15 @@ export function buildCsvString(results: AudiogramResult[]): string {
       r.reliability ?? '',
       r.needs_review || reviewItems.length ? 'YES' : 'NO',
       Math.round(r.processing_time_ms),
-      computePta3(r.right) ?? '',
-      computePta4(r.right) ?? '',
+      ptaCell(computePta3(r.right)),
+      ptaCell(computePta4(r.right)),
       r.right.speech.srt_db ?? '',
       r.right.speech.srt_masking_db ?? '',
       r.right.speech.wrs_percent ?? '',
       r.right.speech.wrs_level_db ?? '',
       r.right.speech.wrs_masking_db ?? '',
-      computePta3(r.left) ?? '',
-      computePta4(r.left) ?? '',
+      ptaCell(computePta3(r.left)),
+      ptaCell(computePta4(r.left)),
       r.left.speech.srt_db ?? '',
       r.left.speech.srt_masking_db ?? '',
       r.left.speech.wrs_percent ?? '',
@@ -110,6 +118,14 @@ export function buildCsvString(results: AudiogramResult[]): string {
       }
     }
     row.push(reviewItems.map((it) => `${it.location}: ${it.message}`).join('; '));
+    for (const avg of [
+      computePta3(r.right),
+      computePta4(r.right),
+      computePta3(r.left),
+      computePta4(r.left),
+    ]) {
+      row.push(avg.kind === 'so' ? 'NR' : '');
+    }
     lines.push(row.map(csvEsc).join(','));
   }
   return '\uFEFF' + lines.join('\r\n');

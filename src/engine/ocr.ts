@@ -64,7 +64,7 @@ export function hasInk(
   return ratio > 0.004 && ratio < 0.75;
 }
 
-function estimateInkAspect(crop: RgbaImage): number {
+function inkBox(crop: RgbaImage): { w: number; h: number } | null {
   const minCh = toMinChannel(crop);
   const bgMed = medianU8(minCh);
   const thr = Math.min(185, bgMed - 35);
@@ -85,8 +85,8 @@ function estimateInkAspect(crop: RgbaImage): number {
       }
     }
   }
-  if (count < 4 || maxX < minX || maxY < minY) return 1.0;
-  return (maxX - minX + 1) / Math.max(1, maxY - minY + 1);
+  if (count < 4 || maxX < minX || maxY < minY) return null;
+  return { w: maxX - minX + 1, h: maxY - minY + 1 };
 }
 
 function preprocessForOcr(
@@ -137,6 +137,14 @@ function psmEnum(psm: number): PSM {
     default:
       return PSM.SINGLE_BLOCK;
   }
+}
+
+export interface NumberCell {
+  value: number | null;
+  confidence: number;
+  raw: string;
+  /** The cell has ink but no number could be read (an empty cell or a lone dash is not `unread`). */
+  unread: boolean;
 }
 
 export class OcrEngine {
@@ -203,15 +211,16 @@ export class OcrEngine {
     crop: RgbaImage,
     allowDecimal = false,
     allowNegative = false,
-  ): Promise<{ value: number | null; confidence: number; raw: string }> {
+  ): Promise<NumberCell> {
     if (!hasInk(crop)) {
-      return { value: null, confidence: 1.0, raw: '' };
+      return { value: null, confidence: 1.0, raw: '', unread: false };
     }
     let whitelist = '0123456789';
     if (allowDecimal) whitelist += '.';
     if (allowNegative) whitelist += '-';
 
-    const aspect = estimateInkAspect(crop);
+    const ink = inkBox(crop);
+    const aspect = ink ? ink.w / ink.h : 1.0;
     const attempts: Array<[number, boolean]> =
       aspect < 0.92
         ? [
@@ -249,7 +258,14 @@ export class OcrEngine {
       }
     }
 
-    return { value: bestVal, confidence: bestConf, raw: bestRaw };
+    // A flat horizontal stroke is a "-" placeholder for "not tested"
+    const isDash = ink !== null && aspect > 2 && ink.h < crop.height * 0.2;
+    return {
+      value: bestVal,
+      confidence: bestConf,
+      raw: bestRaw,
+      unread: bestVal === null && !isDash,
+    };
   }
 
   async terminate(): Promise<void> {

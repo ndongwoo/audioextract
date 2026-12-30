@@ -1,0 +1,133 @@
+/** Guards against wrong values reaching the EMR text without a visible warning. */
+
+import { describe, expect, it } from 'vitest';
+
+import { buildCsvString, formatEmrText } from '../src/engine/formatters.ts';
+import type { RgbaImage } from '../src/engine/image.ts';
+import {
+  type AudiogramResult,
+  collectReviewItems,
+  createEmptyEar,
+  type FormType,
+  type ThresholdPoint,
+} from '../src/engine/models.ts';
+import type { NumberCell, OcrEngine } from '../src/engine/ocr.ts';
+import { extractAudiogram } from '../src/engine/pipeline.ts';
+import { findTestDate } from '../src/engine/tables.ts';
+import { buildSyntheticReport, drawLineRgba } from './synthetic_report.ts';
+
+const HEADER = 'Hearing-Clinic Pure Tone Audiometry Session Date 2026-12-30 Reliability Good';
+const EMPTY_CELL: NumberCell = { value: null, confidence: 1, raw: '', unread: false };
+
+function fakeOcr(header: string, cell: NumberCell = EMPTY_CELL): OcrEngine {
+  return {
+    recognizeText: async () => ({ text: header, confidence: 0.9 }),
+    recognizeNumberCell: async () => cell,
+  } as unknown as OcrEngine;
+}
+
+/** Synthetic report plus an empty speech table for each ear. */
+function reportWithSpeechTable(): RgbaImage {
+  const img = buildSyntheticReport();
+  for (const [x1, x2] of [[40, 580], [620, 1160]]) {
+    for (const y of [1330, 1370, 1410, 1450]) drawLineRgba(img, x1, y, x2, y, 90, 90, 90, 2);
+    for (let i = 0; i < 7; i++) {
+      const x = x1 + ((x2 - x1) * i) / 6;
+      drawLineRgba(img, x, 1330, x, 1450, 90, 90, 90, 2);
+    }
+  }
+  return img;
+}
+
+function extract(img: RgbaImage, ocr: OcrEngine, form?: FormType): Promise<AudiogramResult> {
+  return extractAudiogram(img, 'synthetic.png', ocr, undefined, form);
+}
+
+function acPoint(db: number | null, nr = false): ThresholdPoint {
+  return { threshold_db: db, no_response: nr, review_reasons: [] } as unknown as ThresholdPoint;
+}
+
+describe('NR handling is the same in every output', () => {
+  const res = {
+    source_name: 'x',
+    form_type: 'OTOsuite',
+    review_reasons: [],
+    processing_time_ms: 1,
+    right: createEmptyEar('right'),
+    left: createEmptyEar('left'),
+  } as unknown as AudiogramResult;
+  res.right.ac = { 500: acPoint(90), 1000: acPoint(110, true), 2000: acPoint(120), 4000: acPoint(120) };
+  res.left.ac = { 500: acPoint(30), 1000: acPoint(30), 2000: acPoint(35), 4000: acPoint(40, true) };
+
+  it('shows s.o instead of an average of NR intensities', () => {
+    expect(formatEmrText(res, 'basic')).toBe('-/s.o, -/31');
+    const full = formatEmrText(res, 'full');
+    expect(full).toContain('[Right] (PTA4 s.o, PTA3 s.o)');
+    expect(full).toContain('[Left] (PTA4 s.o, PTA3 31.7 dB)');
+  });
+
+  it('leaves the CSV average blank and marks the NR column', () => {
+    const [head, row] = buildCsvString([res]).slice(1).split('\r\n').map((l) => l.split(','));
+    const cell = (name: string) => row[head.indexOf(name)];
+    expect([cell('R_PTA3'), cell('R_PTA3_NR')]).toEqual(['', 'NR']);
+    expect([cell('L_PTA3'), cell('L_PTA3_NR')]).toEqual(['31.7', '']);
+    expect([cell('L_PTA4'), cell('L_PTA4_NR')]).toEqual(['', 'NR']);
+  });
+});
+
+describe('Extraction problems are flagged for review', () => {
+  it('does not flag a cleanly read report', async () => {
+    const res = await extract(reportWithSpeechTable(), fakeOcr(HEADER));
+    expect(formatEmrText(res)).toBe('-/30, -/30');
+    expect(collectReviewItems(res)).toEqual([]);
+  });
+
+  it('flags missing PTA thresholds until they are filled in', async () => {
+    const img = reportWithSpeechTable();
+    for (let i = 0; i < img.data.length; i += 4) {
+      if (img.data[i] === 210 && img.data[i + 1] === 60) img.data.fill(255, i, i + 3);
+    }
+    const res = await extract(img, fakeOcr(HEADER));
+    expect(res.needs_review).toBe(true);
+    expect(collectReviewItems(res).map((i) => i.location)).toEqual(['Right AC']);
+    for (const f of [500, 1000, 2000]) res.right.ac[f] = acPoint(30);
+    expect(collectReviewItems(res)).toEqual([]);
+  });
+
+  it('reports no symbols for an unknown form, and extracts once the form is chosen', async () => {
+    const img = reportWithSpeechTable();
+    const unknown = await extract(img, fakeOcr(''));
+    expect(unknown.form_type).toBe('Unknown');
+    expect(formatEmrText(unknown)).toBe('-/-, -/-');
+    expect(unknown.review_reasons.join()).toContain('양식');
+
+    const forced = await extract(img, fakeOcr(''), 'Hearing-Clinic A');
+    expect(forced.form_type).toBe('Hearing-Clinic A');
+    expect(formatEmrText(forced)).toBe('-/30, -/30');
+  });
+
+  it.each<[string, NumberCell]>([
+    ['판독 실패', { value: null, confidence: 0, raw: '', unread: true }],
+    ['신뢰도 낮음', { value: 40, confidence: 0.3, raw: '40', unread: false }],
+    ['음수 판독', { value: -5, confidence: 0.9, raw: '-5', unread: false }],
+  ])('flags speech cells: %s', async (text, cell) => {
+    const res = await extract(reportWithSpeechTable(), fakeOcr(HEADER, cell));
+    expect(res.right.speech.needs_review).toBe(true);
+    expect(res.right.speech.review_reasons.join()).toContain(text);
+  });
+});
+
+describe('Test date selection', () => {
+  it.each([
+    ['Birth Date 2015-03-02 Session Date 2026-12-30', '2026-12-30', false],
+    ['DOB: 2015.3.2 ID 1234 2026.12.30', '2026-12-30', false],
+    ['Date of Birth 2015-03-02', null, false],
+    ['Report Date: 2026/12/30', '2026-12-30', false],
+    ['2026-12-30', '2026-12-30', false],
+    ['2015-03-02 2026-12-30', '2026-12-30', true],
+    ['Birth Session Date 2015-03-02 2026-12-30', '2015-03-02', true],
+    ['no date', null, false],
+  ])('%s', (text, date, ambiguous) => {
+    expect(findTestDate(text)).toEqual({ date, ambiguous });
+  });
+});

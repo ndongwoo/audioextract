@@ -8,9 +8,12 @@ import {
   type GridCalibration,
   type SpeechResult,
 } from './models.ts';
-import { hasInk, type OcrEngine } from './ocr.ts';
+import { hasInk, type NumberCell, type OcrEngine } from './ocr.ts';
 
-const DATE_RE = /(20\d{2})[-./](\d{1,2})[-./](\d{1,2})/;
+const DATE_RE = /((?:19|20)\d{2})[-./](\d{1,2})[-./](\d{1,2})/g;
+const DATE_LABEL_RE =
+  /(birth|d\.?\s?o\.?\s?b\b|born)|((?:session|test|exam\w*|measure\w*)\s*date)|(report\s*date)/gi;
+const MIN_OCR_CONFIDENCE = 0.65;
 const RELIABILITY_WORDS = ['Good', 'Fair', 'Poor', 'Excellent', 'Questionable'];
 
 function findPeaks1d(arr: Float32Array, thresh: number, minDist: number): number[] {
@@ -47,6 +50,35 @@ function colMeanMask(mask: Uint8Array, w: number, y1: number, y2: number): Float
   return out;
 }
 
+/**
+ * Pick the test date from the header text. Each date takes the nearest label before it,
+ * so that a birth date is never used; without a usable label the latest date is chosen.
+ */
+export function findTestDate(headerText: string): { date: string | null; ambiguous: boolean } {
+  const dates: Array<{ iso: string; label: 'test' | 'report' | null }> = [];
+  let prevEnd = 0;
+  for (const m of headerText.matchAll(DATE_RE)) {
+    const before = headerText.slice(prevEnd, m.index);
+    prevEnd = m.index + m[0].length;
+    const mo = Number(m[2]);
+    const dy = Number(m[3]);
+    if (mo < 1 || mo > 12 || dy < 1 || dy > 31) continue;
+    const label = [...before.matchAll(DATE_LABEL_RE)].pop();
+    if (label?.[1]) continue;
+    dates.push({
+      iso: `${m[1]}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`,
+      label: label?.[2] ? 'test' : label?.[3] ? 'report' : null,
+    });
+  }
+  if (!dates.length) return { date: null, ambiguous: false };
+
+  const latest = dates.map((d) => d.iso).sort()[dates.length - 1];
+  const labelled =
+    dates.find((d) => d.label === 'test') ?? dates.find((d) => d.label === 'report');
+  if (labelled) return { date: labelled.iso, ambiguous: labelled.iso !== latest };
+  return { date: latest, ambiguous: dates.some((d) => d.iso !== latest) };
+}
+
 export async function extractHeaderMetadata(
   img: RgbaImage,
   formType: FormType,
@@ -59,14 +91,10 @@ export async function extractHeaderMetadata(
   let testDate: string | null = null;
   let reliability: string | null = null;
 
-  const mDate = DATE_RE.exec(headerText);
-  if (mDate) {
-    const yr = Number(mDate[1]);
-    const mo = Number(mDate[2]);
-    const dy = Number(mDate[3]);
-    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
-      testDate = `${String(yr).padStart(4, '0')}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
-    }
+  const found = findTestDate(headerText);
+  testDate = found.date;
+  if (found.ambiguous) {
+    reasons.push(`상단에 날짜가 여러 개 있어 검사일(${testDate})이 불확실합니다`);
   }
 
   let rx1: number;
@@ -137,13 +165,25 @@ function freqSpanCells(grid: GridCalibration): Record<number, [number, number]> 
   return spans;
 }
 
+export interface MaskingTable {
+  ac: Record<number, number>;
+  bc: Record<number, number>;
+  /** Cells whose value could not be read reliably (frequency -> reason). */
+  uncertain_ac: Record<number, string>;
+  uncertain_bc: Record<number, string>;
+}
+
+function emptyMaskingTable(): MaskingTable {
+  return { ac: {}, bc: {}, uncertain_ac: {}, uncertain_bc: {} };
+}
+
 export async function extractMaskingTable(
   img: RgbaImage,
   grid: GridCalibration,
   formType: FormType,
   ocr: OcrEngine,
   debugRegions: DebugRegion[],
-): Promise<{ ac: Record<number, number>; bc: Record<number, number> }> {
+): Promise<MaskingTable> {
   const { width: w, height: h } = img;
   const [px, py, pw, ph] = grid.plot_rect;
   const y1 = py + ph + Math.floor(ph * 0.04);
@@ -152,7 +192,7 @@ export async function extractMaskingTable(
   const x2 = Math.min(w, px + pw + Math.floor(pw * 0.03));
 
   const roi = cropRgba(img, x1, y1, x2 - x1, y2 - y1);
-  if (roi.width <= 0 || roi.height <= 0) return { ac: {}, bc: {} };
+  if (roi.width <= 0 || roi.height <= 0) return emptyMaskingTable();
 
   const gray = toGrayLuma(roi);
   const bgMed = medianU8(gray);
@@ -180,7 +220,7 @@ export async function extractMaskingTable(
       }
     }
   }
-  if (!rowBounds) return { ac: {}, bc: {} };
+  if (!rowBounds) return emptyMaskingTable();
 
   const [ryTop, ryMid, ryBot] = rowBounds;
   const rowH = Math.max(10, Math.min(ryMid - ryTop, ryBot - ryMid));
@@ -220,12 +260,11 @@ export async function extractMaskingTable(
     freqCells = freqSpanCells(grid);
   }
 
-  const acMasking: Record<number, number> = {};
-  const bcMasking: Record<number, number> = {};
+  const out = emptyMaskingTable();
 
-  for (const [condName, cy1, cy2, target] of [
-    ['AC', acY1, acY2, acMasking],
-    ['BC', bcY1, bcY2, bcMasking],
+  for (const [condName, cy1, cy2, target, uncertain] of [
+    ['AC', acY1, acY2, out.ac, out.uncertain_ac],
+    ['BC', bcY1, bcY2, out.bc, out.uncertain_bc],
   ] as const) {
     for (const [fStr, [cx1, cx2]] of Object.entries(freqCells)) {
       const f = Number(fStr);
@@ -235,23 +274,42 @@ export async function extractMaskingTable(
       if (ccx2 <= ccx1 + 3 || cy2 <= cy1 + 3) continue;
       const crop = cropRgba(img, ccx1, cy1, ccx2 - ccx1, cy2 - cy1);
       if (!hasInk(crop, 0.1)) continue;
-      const { value } = await ocr.recognizeNumberCell(crop, false, false);
+      const { value, confidence, unread } = await ocr.recognizeNumberCell(crop, false, false);
+      if (unread) uncertain[f] = 'EM 판독 실패: 원본 확인';
       if (value !== null) {
         const ival = Math.round(value);
         if (ival >= 0 && ival <= 120) {
           target[f] = ival;
+          if (confidence < MIN_OCR_CONFIDENCE) {
+            uncertain[f] = `EM 판독 신뢰도 낮음 (${ival}, ${confidence.toFixed(2)})`;
+          }
           debugRegions.push({
             label: `${grid.ear[0].toUpperCase()}_M_${condName}_${f}`,
             bbox: [ccx1, cy1, ccx2 - ccx1, cy2 - cy1],
             value: String(ival),
             color: '#0284c7',
           });
+        } else {
+          uncertain[f] = `EM 판독 범위 이상 (${ival})`;
         }
       }
     }
   }
 
-  return { ac: acMasking, bc: bcMasking };
+  return out;
+}
+
+/** Flag a speech-table cell that was unreadable, read with low confidence, or read as negative. */
+function checkSpeechCell(sp: SpeechResult, label: string, cell: NumberCell): void {
+  let reason: string | null = null;
+  if (cell.unread) reason = `${label} 판독 실패: 원본 확인`;
+  else if (cell.value === null) return;
+  else if (cell.confidence < MIN_OCR_CONFIDENCE) {
+    reason = `${label} OCR 신뢰도 낮음 (${cell.confidence.toFixed(2)})`;
+  } else if (cell.value < 0) reason = `${label} 음수 판독 (${cell.value}): 원본 확인`;
+  if (!reason) return;
+  sp.needs_review = true;
+  sp.review_reasons.push(reason);
 }
 
 function validateSpeechRanges(sp: SpeechResult): void {
@@ -339,12 +397,16 @@ export async function extractSpeechHearingClinicA(
       const rowKind =
         tUp.includes('SRT') || (rIdx === 0 && !tUp.includes('WRS')) ? 'SRT' : 'WRS';
 
-      const readCol = async (colIdx: number, allowDec = false) => {
-        if (colIdx >= cols.length) return { value: null as number | null, confidence: 1 };
+      const readCol = async (
+        colIdx: number,
+        allowDec = false,
+        allowNeg = false,
+      ): Promise<NumberCell> => {
+        if (colIdx >= cols.length) return { value: null, confidence: 1, raw: '', unread: false };
         const [cx1, cx2] = cols[colIdx];
         const pad = Math.max(2, Math.floor((cx2 - cx1) * 0.06));
         const crop = cropRgba(img, cx1 + pad, ry1, cx2 - cx1 - 2 * pad, ry2 - ry1);
-        const r = await ocr.recognizeNumberCell(crop, allowDec, false);
+        const r = await ocr.recognizeNumberCell(crop, allowDec, allowNeg);
         if (r.value !== null) {
           debugRegions.push({
             label: `${ear[0].toUpperCase()}_${rowKind}_c${colIdx}`,
@@ -357,24 +419,21 @@ export async function extractSpeechHearingClinicA(
       };
 
       const pct = await readCol(3, true);
-      const db = await readCol(4, false);
+      const db = await readCol(4, false, true);
       const em = await readCol(5, false);
 
       if (rowKind === 'SRT') {
         sp.srt_db = db.value !== null ? Math.round(db.value) : null;
         sp.srt_masking_db = em.value !== null ? Math.round(em.value) : null;
-        if (db.value !== null && db.confidence < 0.65) {
-          sp.needs_review = true;
-          sp.review_reasons.push(`SRT OCR 신뢰도 낮음 (${db.confidence.toFixed(2)})`);
-        }
+        checkSpeechCell(sp, 'SRT', db);
+        checkSpeechCell(sp, 'SRT 차폐', em);
       } else {
         sp.wrs_percent = pct.value !== null ? Math.round(pct.value * 10) / 10 : null;
         sp.wrs_level_db = db.value !== null ? Math.round(db.value) : null;
         sp.wrs_masking_db = em.value !== null ? Math.round(em.value) : null;
-        if (pct.value !== null && pct.confidence < 0.65) {
-          sp.needs_review = true;
-          sp.review_reasons.push(`WRS% OCR 신뢰도 낮음 (${pct.confidence.toFixed(2)})`);
-        }
+        checkSpeechCell(sp, 'WRS%', pct);
+        checkSpeechCell(sp, 'WRS 제시강도', db);
+        checkSpeechCell(sp, 'WRS 차폐', em);
       }
     }
 
@@ -522,10 +581,11 @@ export async function extractSpeechOtosuite(
 
     const dbCrop = cropRgba(img, cols[3][0] + 3, ry1, cols[3][1] - cols[3][0] - 6, ry2 - ry1);
     const scCrop = cropRgba(img, cols[4][0] + 3, ry1, cols[4][1] - cols[4][0] - 6, ry2 - ry1);
-    const dbRes = await ocr.recognizeNumberCell(dbCrop, false, false);
+    const dbRes = await ocr.recognizeNumberCell(dbCrop, false, true);
     const scRes = await ocr.recognizeNumberCell(scCrop, true, false);
 
     if (tUp.includes('SRT')) {
+      checkSpeechCell(targetSp, 'SRT', dbRes);
       targetSp.srt_db = dbRes.value !== null ? Math.round(dbRes.value) : null;
       if (dbRes.value !== null) {
         debugRegions.push({
@@ -536,6 +596,8 @@ export async function extractSpeechOtosuite(
         });
       }
     } else if (tUp.includes('WRS') || tUp.includes('SDS') || scRes.value !== null) {
+      checkSpeechCell(targetSp, 'WRS%', scRes);
+      checkSpeechCell(targetSp, 'WRS 제시강도', dbRes);
       targetSp.wrs_level_db = dbRes.value !== null ? Math.round(dbRes.value) : null;
       targetSp.wrs_percent = scRes.value !== null ? Math.round(scRes.value * 10) / 10 : null;
       if (dbRes.value !== null) {
